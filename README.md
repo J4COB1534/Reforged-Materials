@@ -18,10 +18,11 @@ Nothing changes on load, and it works on nearly any part, stock or modded.
 Drop the `ReforgedRedux` folder into your `GameData` folder.
 
 ## Good to know
-- Heat tiles give the part extra heat tolerance while they're on, and add a little weight
+- Heat tiles give the part extra heat tolerance while they're on (up to 3300 K), and add a little weight
   (about 8 kg per square metre they cover). You can turn the weight and the extra heat tolerance off in Settings.
 - Painted textures are saved in `GameData/ReforgedRedux/PluginData/BakeCache` so crafts load
   faster next time. If a painted part ever looks wrong, use Clear paint cache in Settings.
+  The folder stays under 500 MB by default. You can change the limit in Settings, or turn it off.
 - Reset to stock is a real reset. The mod keeps each part's original materials safe and never
   changes a part for good.
 
@@ -30,6 +31,12 @@ You can drop in your own, no config needed. Put an image (png or jpg) into
 `GameData/ReforgedRedux/Weather/` and it shows up in the Dirt tab automatically, named from the
 filename. Want surface depth too? Put a normal map next to it with the same name plus `_n`, for
 example `mytexture.png` and `mytexture_n.png`.
+
+Want your texture to work as a heat shield, or to come with its own shine? Open
+`TextureSettings_Example.cfg` in the same folder. It explains two optional lines:
+`heatShield = true` (adds weight and heat tolerance like the built-in Heat tiles) and
+`shine = Satin` (any finish name from the Finish tab). Settings > Open texture folder
+takes you straight there. New textures and settings show up after a game restart.
 
 One thing that matters: use an OpenGL normal map, not a DirectX one, or the lighting and
 reflections come out wrong. Most sites offer both, so grab the one marked OpenGL / GL / OGL. Any file format (with or without an alpha channel) works, the mod sorts that out for you.

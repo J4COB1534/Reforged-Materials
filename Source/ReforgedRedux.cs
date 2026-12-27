@@ -7,6 +7,7 @@ using KSP.UI.Screens;
 
 namespace ReforgedRedux
 {
+    // The part module: stores a part's paint and applies it
     public class ModuleReforged : PartModule, IPartMassModifier
     {
         [KSPField(isPersistant = true)] public bool  rdxFinish = false;
@@ -165,6 +166,7 @@ namespace ReforgedRedux
             FillSlot(m, "_MaskTex", 255, 0, 0, 255);
         }
 
+        // Which meshes to leave alone (effects, glass, flags)
         static readonly string[] AlienShaders = {
             "waterfall", "particle", "/additive", "smoke", "kerbalfx", "sootstreak",
             "scatterer", "eve/", "eve-", "eve ", "atmosphere", "deferred/",
@@ -174,6 +176,18 @@ namespace ReforgedRedux
         static readonly string[] SkipNames = { "flag", "window", "glass", "canopy", "overlay" };
 
         internal static bool SkipRenderer(Renderer r) { return SkipReason(r) != null; }
+
+        internal static bool IsEffect(Renderer r)
+        {
+            if (!(r is MeshRenderer || r is SkinnedMeshRenderer)) return true;
+            if (r.name.IndexOf("overlay", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            Material sm = r.sharedMaterial;
+            if (sm == null || sm.shader == null) return false;
+            string shn = sm.shader.name.ToLowerInvariant();
+            if (shn.Contains("depthmask")) return true;
+            for (int i = 0; i < AlienShaders.Length; i++) if (shn.Contains(AlienShaders[i])) return true;
+            return false;
+        }
 
         internal static string SkipReason(Renderer r)
         {
@@ -240,10 +254,12 @@ namespace ReforgedRedux
 
         bool excludedPart;
         bool isFairing;
+        bool proceduralPart;
         int lastRenderCount = -1;
         internal static readonly HashSet<string> IgnoredParts = new HashSet<string>();
         internal bool Excluded { get { return excludedPart; } }
 
+        // Ignored parts
         internal static void RefreshIgnored(string partName)
         {
             liveModules.RemoveWhere(delegate(ModuleReforged mm) { return mm == null; });
@@ -307,6 +323,7 @@ namespace ReforgedRedux
             catch { return null; }
         }
 
+        // Mesh helpers
         internal static Mesh MeshOf(Renderer r)
         {
             if (r == null) return null;
@@ -352,11 +369,206 @@ namespace ReforgedRedux
         void TrackSplit(Renderer r, Mesh nm)
         {
             nm.name = "RDXcut";
-            SetMeshOf(r, nm);
             splitMeshes.Add(nm);
             ourSplitIds.Add(nm.GetInstanceID());
+            MeshFilter mf = (proceduralPart && !(r is SkinnedMeshRenderer)) ? r.GetComponent<MeshFilter>() : null;
+            if (mf != null && mf.sharedMesh != null && !IsCut(mf.sharedMesh)) { AddLiveCut(r, mf, nm); return; }
+            SetMeshOf(r, nm);
         }
 
+        // Procedural parts and wings
+        class LiveCut
+        {
+            public Renderer r; public MeshFilter mf; public Mesh orig, cut; public ModuleReforged owner;
+            public int verts; public Bounds box;
+            public Mesh seenMesh; public int seenVerts; public Bounds seenBox;
+            public bool shown;
+        }
+        static readonly List<LiveCut> liveCuts = new List<LiveCut>();
+        static bool camHooked;
+        static int camDepth;
+
+        void AddLiveCut(Renderer r, MeshFilter mf, Mesh nm)
+        {
+            LiveCut lc = new LiveCut();
+            lc.r = r; lc.mf = mf; lc.orig = mf.sharedMesh; lc.cut = nm; lc.owner = this;
+            lc.verts = lc.orig.vertexCount; lc.box = lc.orig.bounds;
+            lc.seenMesh = lc.orig; lc.seenVerts = lc.verts; lc.seenBox = lc.box;
+            liveCuts.Add(lc);
+            if (!camHooked) { camHooked = true; Camera.onPreCull += LiveIn; Camera.onPostRender += LiveOut; }
+        }
+
+        void DropLiveCuts()
+        {
+            for (int i = liveCuts.Count - 1; i >= 0; i--)
+            {
+                LiveCut lc = liveCuts[i];
+                if (lc.owner != this) continue;
+                if (lc.mf != null && lc.mf.sharedMesh == lc.cut) lc.mf.sharedMesh = lc.orig;
+                liveCuts.RemoveAt(i);
+            }
+        }
+
+        Mesh LiveCutOf(Renderer r)
+        {
+            for (int i = 0; i < liveCuts.Count; i++)
+                if (liveCuts[i].owner == this && liveCuts[i].r == r) return liveCuts[i].cut;
+            return null;
+        }
+
+        int LiveCount()
+        {
+            int n = 0;
+            for (int i = 0; i < liveCuts.Count; i++) if (liveCuts[i].owner == this) n++;
+            return n;
+        }
+
+        static void LiveIn(Camera cam)
+        {
+            if (camDepth++ > 0 || liveCuts.Count == 0) return;
+            try
+            {
+                for (int i = liveCuts.Count - 1; i >= 0; i--)
+                {
+                    LiveCut lc = liveCuts[i];
+                    if (lc.r == null || lc.mf == null || lc.cut == null || lc.owner == null) { liveCuts.RemoveAt(i); continue; }
+                    Mesh cur = lc.mf.sharedMesh;
+                    if (cur == lc.cut) { lc.shown = true; continue; }
+                    if (cur == null || cur != lc.orig || cur.vertexCount != lc.verts || cur.bounds != lc.box)
+                    {
+                        lc.owner.LiveMoved(lc, cur);
+                        continue;
+                    }
+                    lc.mf.sharedMesh = lc.cut;
+                    lc.shown = true;
+                }
+            }
+            catch (Exception e) { Debug.LogWarning("[ReforgedRedux] live cut swap failed: " + e.Message); }
+        }
+
+        static void LiveOut(Camera cam)
+        {
+            if (camDepth > 0) camDepth--;
+            if (camDepth > 0) return;
+            for (int i = 0; i < liveCuts.Count; i++)
+            {
+                LiveCut lc = liveCuts[i];
+                if (!lc.shown) continue;
+                lc.shown = false;
+                if (lc.mf != null && lc.mf.sharedMesh == lc.cut) lc.mf.sharedMesh = lc.orig;
+            }
+        }
+
+        internal static void LiveReset()
+        {
+            if (camDepth == 0) return;
+            camDepth = 0;
+            LiveOut(null);
+        }
+
+        void LiveMoved(LiveCut lc, Mesh cur)
+        {
+            int v = (cur != null) ? cur.vertexCount : -1;
+            Bounds b = (cur != null) ? cur.bounds : new Bounds();
+            float now = Time.realtimeSinceStartup;
+            bool moving = cur != lc.seenMesh || v != lc.seenVerts || b != lc.seenBox;
+            lc.seenMesh = cur; lc.seenVerts = v; lc.seenBox = b;
+            if (!shapeDirty) { shapeDirty = true; shapeTime = (cur != lc.orig) ? now - 0.25f : now; }
+            else if (moving) shapeTime = now;
+        }
+
+        // Piece names for the Mesh Picker
+        internal Mesh PickMesh(Renderer r) { Mesh m = FullMesh(r); return (m != null) ? m : MeshOf(r); }
+        internal Mesh ShownMesh(Renderer r) { Mesh c = LiveCutOf(r); return (c != null) ? c : MeshOf(r); }
+
+        internal static string PieceKey(Part p, Renderer r)
+        {
+            if (r == null) return "";
+            if (p == null) return r.name;
+            if (r.transform.IsChildOf(p.transform)) return RelPath(r.transform, p.transform);
+            for (int i = 0; i < p.Modules.Count; i++)
+            {
+                ModuleJettison mj = p.Modules[i] as ModuleJettison;
+                if (mj == null || mj.jettisonTransform == null || !r.transform.IsChildOf(mj.jettisonTransform)) continue;
+                string home = JettisonHome(p, mj);
+                if (home == null) break;
+                return (r.transform == mj.jettisonTransform) ? home : home + "/" + RelPath(r.transform, mj.jettisonTransform);
+            }
+            return RelPath(r.transform, p.transform);
+        }
+
+        static string JettisonHome(Part p, ModuleJettison mj)
+        {
+            try
+            {
+                Part pref = (p.partInfo != null) ? p.partInfo.partPrefab : null;
+                if (pref == null || mj.jettisonTransform == null) return null;
+                Transform t = pref.FindModelTransform(mj.jettisonTransform.name);
+                return (t != null) ? RelPath(t, pref.transform) : null;
+            }
+            catch { return null; }
+        }
+
+        // Part size, so region cuts follow resizes
+        internal static List<Transform> Shrouds(Part p)
+        {
+            List<Transform> jet = new List<Transform>();
+            for (int i = 0; i < p.Modules.Count; i++)
+            {
+                ModuleJettison mj = p.Modules[i] as ModuleJettison;
+                if (mj == null) continue;
+                if (mj.jettisonTransform != null) jet.Add(mj.jettisonTransform);
+                string[] nm = (mj.jettisonName ?? "").Split(',');
+                for (int k = 0; k < nm.Length; k++)
+                {
+                    if (nm[k].Trim().Length == 0) continue;
+                    Transform[] ts = p.FindModelTransforms(nm[k].Trim());
+                    if (ts != null) jet.AddRange(ts);
+                }
+            }
+            return jet;
+        }
+
+        internal static bool InShroud(Renderer r, List<Transform> jet)
+        {
+            for (int k = 0; k < jet.Count; k++) if (r.transform.IsChildOf(jet[k])) return true;
+            return false;
+        }
+
+        internal static bool PartBox(Part p, out Vector3 mn, out Vector3 sz)
+        {
+            mn = Vector3.zero; sz = Vector3.one;
+            if (p == null) return false;
+            List<Transform> jet = Shrouds(p);
+            Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
+            bool any = false;
+            List<Renderer> rs = WeatherCache.PartRenderers(p);
+            for (int i = 0; i < rs.Count; i++)
+            {
+                Renderer r = rs[i];
+                if (r == null || SkipRenderer(r)) continue;
+                if (InShroud(r, jet)) continue;
+                Mesh m = MeshOf(r);
+                if (m == null) continue;
+                Bounds b = m.bounds;
+                for (int c = 0; c < 8; c++)
+                {
+                    Vector3 lp = new Vector3((c & 1) == 0 ? b.min.x : b.max.x, (c & 2) == 0 ? b.min.y : b.max.y, (c & 4) == 0 ? b.min.z : b.max.z);
+                    Vector3 q = p.transform.InverseTransformPoint(r.transform.TransformPoint(lp));
+                    lo = Vector3.Min(lo, q); hi = Vector3.Max(hi, q);
+                    any = true;
+                }
+            }
+            if (!any) return false;
+            mn = lo; sz = hi - lo;
+            float big = Mathf.Max(sz.x, Mathf.Max(sz.y, sz.z));
+            if (big < 1e-5f) return false;
+            float eps = Mathf.Max(1e-4f, big * 1e-3f);
+            sz = new Vector3(Mathf.Max(sz.x, eps), Mathf.Max(sz.y, eps), Mathf.Max(sz.z, eps));
+            return true;
+        }
+
+        // Copied parts
         bool ResetForeignMesh(Renderer r)
         {
             Mesh cm = MeshOf(r);
@@ -405,7 +617,7 @@ namespace ReforgedRedux
             {
                 Renderer r = rs[i];
                 if (r == null) continue;
-                Mesh m = MeshOf(r);
+                Mesh m = ShownMesh(r);
                 if (!IsCut(m)) continue;
                 Material[] sm = r.sharedMaterials;
                 if (sm.Length == 0 || sm.Length >= m.subMeshCount) continue;
@@ -415,6 +627,7 @@ namespace ReforgedRedux
             }
         }
 
+        // Conformal Decals
         static int cdlState = -1;
         static Type cdlType;
         static FieldInfo cdlTargets, cdlRend, cdlMesh;
@@ -496,6 +709,7 @@ namespace ReforgedRedux
 
         void FreeSplitMeshes()
         {
+            DropLiveCuts();
             for (int i = 0; i < splitMeshes.Count; i++)
                 if (splitMeshes[i] != null) { ourSplitIds.Remove(splitMeshes[i].GetInstanceID()); Destroy(splitMeshes[i]); }
             splitMeshes.Clear();
@@ -520,6 +734,7 @@ namespace ReforgedRedux
             catch { return null; }
         }
 
+        // Engine shrouds
         List<Renderer> JettisonRenderers()
         {
             List<Renderer> list = new List<Renderer>();
@@ -556,6 +771,13 @@ namespace ReforgedRedux
             if (pris != null)
                 for (int j = 0; j < pris.Length; j++)
                     if (pris[j] != null && !o.mats.Contains(pris[j])) Destroy(pris[j]);
+            for (int i = liveCuts.Count - 1; i >= 0; i--)
+            {
+                LiveCut lc = liveCuts[i];
+                if (lc.owner != this || lc.r != r) continue;
+                if (lc.mf != null) lc.mf.sharedMesh = lc.cut;
+                liveCuts.RemoveAt(i);
+            }
             Mesh cm = MeshOf(r);
             if (cm != null && splitMeshes.Remove(cm)) o.mesh = cm;
             pristine.Remove(r);
@@ -613,7 +835,24 @@ namespace ReforgedRedux
             return mine;
         }
 
+        // Report a part
         static string TexInfo(Texture t) { return (t == null) ? "-" : (t.name + " " + t.width + "x" + t.height); }
+
+        static string ZoneShort(string t) { return (t != null && t.Length > 44) ? t.Substring(0, 44) + ".." : t; }
+
+        bool PickFound(string region)
+        {
+            List<Renderer> rs = OwnRenderers();
+            for (int i = 0; i < rs.Count; i++)
+            {
+                string pk = "pick|" + PieceKey(part, rs[i]) + "#";
+                int slot;
+                if (!region.StartsWith(pk) || !int.TryParse(region.Substring(pk.Length), out slot)) continue;
+                Mesh m = PickMesh(rs[i]);
+                if (m != null && slot >= 0 && slot < m.subMeshCount) return true;
+            }
+            return false;
+        }
 
         internal void LogDiag()
         {
@@ -630,6 +869,22 @@ namespace ReforgedRedux
             sb.Append("  modules:");
             for (int i = 0; i < part.Modules.Count; i++) sb.Append(' ').Append(part.Modules[i].moduleName);
             sb.Append("\n");
+            sb.Append("  procedural=").Append(proceduralPart).Append(" cuts=").Append(splitMeshes.Count).Append(" liveCuts=").Append(LiveCount()).Append("\n");
+            List<Zone> zl = AllZones();
+            for (int zi = 0; zi < zl.Count; zi++)
+            {
+                Zone z = zl[zi];
+                sb.Append("  zone").Append(zi).Append(": ").Append(ZoneName(z.region))
+                  .Append(" | finish=").Append(z.finish).Append(" colour=").Append(z.colored)
+                  .Append(" stack=").Append(string.IsNullOrEmpty(z.stack) ? "-" : z.stack);
+                if (z.region != null && z.region.StartsWith("pick|")) sb.Append(PickFound(z.region) ? " | piece found" : " | PIECE NOT FOUND");
+                else if (IsPlaneTok(z.region))
+                {
+                    Vector3 pw, pu; float pc, pf, ph, pfh; bool puh;
+                    sb.Append(PlaneWorld(part, z.region, out pw, out pc, out pf, out pu, out ph, out puh, out pfh) ? " | plane ok" : " | PLANE BAD");
+                }
+                sb.Append("\n");
+            }
             List<Renderer> own = OwnRenderers();
             List<Renderer> all = new List<Renderer>(part.GetComponentsInChildren<Renderer>(true));
             for (int i = 0; i < own.Count; i++) if (!all.Contains(own[i])) all.Add(own[i]);
@@ -651,8 +906,17 @@ namespace ReforgedRedux
                       .Append(ms.isReadable ? " readable" : " not-readable")
                       .Append(IsCut(ms) && !splitMeshes.Contains(ms) ? " (cut of another part)" : "");
                 else sb.Append(" | no mesh");
+                Mesh lcm = LiveCutOf(r);
+                if (lcm != null) sb.Append(" | live cut sub=").Append(lcm.subMeshCount);
                 Material[] mats = r.sharedMaterials;
                 sb.Append(" | mats=").Append(mats.Length);
+                sb.Append(" | key=").Append(PieceKey(part, r));
+                string[] zsl;
+                if (zoneSlots.TryGetValue(r, out zsl) && zsl != null)
+                {
+                    sb.Append(" | shows=");
+                    for (int q = 0; q < zsl.Length; q++) sb.Append(q > 0 ? "," : "").Append(zsl[q] == null ? "stock" : ZoneShort(zsl[q]));
+                }
                 sb.Append("\n");
                 for (int j = 0; j < mats.Length; j++)
                 {
@@ -680,14 +944,20 @@ namespace ReforgedRedux
             Debug.Log(sb.ToString());
         }
 
+        // Loading a part
         public override void OnStart(StartState state)
         {
             ReforgedPainter.EnsureSettings();
             liveModules.Add(this);
             excludedPart = ExcludedPart();
             isFairing = false;
+            proceduralPart = false;
             for (int i = 0; i < part.Modules.Count; i++)
-                if (part.Modules[i].moduleName.IndexOf("Fairing", StringComparison.OrdinalIgnoreCase) >= 0) { isFairing = true; break; }
+            {
+                string mn = part.Modules[i].moduleName;
+                if (mn.IndexOf("Fairing", StringComparison.OrdinalIgnoreCase) >= 0) isFairing = true;
+                if (mn.IndexOf("Procedural", StringComparison.OrdinalIgnoreCase) >= 0) proceduralPart = true;
+            }
             if (isFairing && HighLogic.LoadedSceneIsEditor) StartCoroutine(FairingWatch());
         }
 
@@ -710,12 +980,29 @@ namespace ReforgedRedux
         {
             BaseField tf = Fields["rdxTileMass"];
             if (tf != null) tf.guiName = Loc.T("#RDX_HeatTiles", "Heat tiles");
+            if (proceduralPart)
+            {
+                UpdateHeatBuff(false);
+                StartCoroutine(FirstBuildLater());
+                return;
+            }
             if (Active) { if (DeferLoadBakes) EnqueueLoadBake(this); else Rebuild(); }
             UpdateHeatBuff(false);
         }
 
+        System.Collections.IEnumerator FirstBuildLater()
+        {
+            yield return null;
+            if (part == null) yield break;
+            if (Active) { if (DeferLoadBakes) EnqueueLoadBake(this); else Rebuild(); }
+            UpdateHeatBuff(HighLogic.LoadedSceneIsEditor);
+            shapeSig = ShapeSig();
+        }
+
         bool shapeDirty;
         float shapeTime;
+        int shapeSig;
+        float nextShapeCheck;
 
         [KSPEvent(active = true)]
         public void OnPartModelChanged(BaseEventDetails data) { shapeDirty = true; shapeTime = Time.realtimeSinceStartup; }
@@ -723,8 +1010,39 @@ namespace ReforgedRedux
         [KSPEvent(active = true)]
         public void OnChangeTextureScale(BaseEventDetails data) { shapeDirty = true; shapeTime = Time.realtimeSinceStartup; }
 
+        [KSPEvent(active = true)]
+        public void OnPartScaleChanged(BaseEventDetails data) { shapeDirty = true; shapeTime = Time.realtimeSinceStartup; }
+
+        // Shape changes (TweakScale, procedural parts)
+        int ShapeSig()
+        {
+            int h = 17;
+            if (part == null) return h;
+            List<Renderer> rs = WeatherCache.PartRenderers(part);
+            for (int i = 0; i < rs.Count; i++)
+            {
+                Mesh m = MeshOf(rs[i]);
+                if (m == null || IsCut(m)) continue;
+                Bounds b = m.bounds;
+                h = h * 31 + m.vertexCount;
+                h = h * 31 + Mathf.RoundToInt(b.size.x * 1000f);
+                h = h * 31 + Mathf.RoundToInt(b.size.y * 1000f);
+                h = h * 31 + Mathf.RoundToInt(b.size.z * 1000f);
+                h = h * 31 + Mathf.RoundToInt((b.center.x + b.center.y * 3f + b.center.z * 7f) * 1000f);
+            }
+            return h;
+        }
+
         void Update()
         {
+            float now = Time.realtimeSinceStartup;
+            if (proceduralPart && part != null && (Active || rdxTileMass > 0f) && now >= nextShapeCheck)
+            {
+                nextShapeCheck = now + (shapeDirty ? 0.1f : 0.5f);
+                int sig = ShapeSig();
+                if (shapeSig == 0) shapeSig = sig;
+                else if (sig != shapeSig) { shapeSig = sig; shapeDirty = true; shapeTime = now; }
+            }
             if (!shapeDirty || Time.realtimeSinceStartup - shapeTime < 0.3f) return;
             shapeDirty = false;
             if (part == null) return;
@@ -734,6 +1052,7 @@ namespace ReforgedRedux
             WeatherCache.ForgetShape(part, meshIds);
             if (Active) Rebuild();
             UpdateHeatBuff();
+            if (proceduralPart) shapeSig = ShapeSig();
         }
 
         void RefreshPristineTiling()
@@ -744,7 +1063,7 @@ namespace ReforgedRedux
                 Renderer r = kv.Key;
                 if (r == null) continue;
                 Material[] os; origShared.TryGetValue(r, out os);
-                Mesh cm = MeshOf(r);
+                Mesh cm = ShownMesh(r);
                 Material[] cur = IsCut(cm) ? null : r.sharedMaterials;
                 for (int j = 0; j < kv.Value.Length; j++)
                 {
@@ -806,6 +1125,7 @@ namespace ReforgedRedux
         const float StockSmooth = 0.45f;
         const float WinSmooth = 0.8f;
 
+        // Finish and shine
         static bool AutoStock(bool colored, int cmode) { return EvenShine && colored && cmode == 0; }
 
         void ApplyStockFinish(Material m, Shader tu)
@@ -860,6 +1180,7 @@ namespace ReforgedRedux
             for (int i = 0; i < ms.Count; i++)
                 if (ms[i] != null && ms[i].part != null && ms[i].Active) ms[i].Rebuild();
         }
+        // Gradual loading
         static readonly Queue<ModuleReforged> loadQueue = new Queue<ModuleReforged>();
         static void EnqueueLoadBake(ModuleReforged m) { if (m != null) loadQueue.Enqueue(m); }
         public static void ClearLoadQueue() { loadQueue.Clear(); }
@@ -877,7 +1198,9 @@ namespace ReforgedRedux
             return false;
         }
 
-        static void SweepCaches()
+        static void SweepCaches() { WeatherCache.EvictExcept(LiveTextures()); }
+
+        internal static HashSet<int> LiveTextures()
         {
             liveModules.RemoveWhere(delegate(ModuleReforged mm) { return mm == null; });
             HashSet<int> live = new HashSet<int>();
@@ -913,9 +1236,10 @@ namespace ReforgedRedux
                     Texture g = mat.HasProperty(IdMetalGloss) ? mat.GetTexture(IdMetalGloss) : null; if (g != null) live.Add(g.GetInstanceID());
                 }
             }
-            WeatherCache.EvictExcept(live);
+            return live;
         }
 
+        // Back to stock
         void RestoreOriginals()
         {
             foreach (KeyValuePair<Renderer, Material[]> kv in origShared)
@@ -989,6 +1313,7 @@ namespace ReforgedRedux
             FreeSplitMeshes();
         }
 
+        // Region cutting
         void RegionExtent(List<Renderer> rs, Vector3 wdir, out float lo, out float hi)
         {
             lo = float.MaxValue; hi = float.MinValue;
@@ -1067,6 +1392,7 @@ namespace ReforgedRedux
             for (int j = 0; j < n; j++) outside[j] = (pris[j] != null) ? StockCopy(pris[j]) : null;
             Material[] inMats = (target == 1) ? outside : work;
             Material[] outMats = (target == 1) ? work : outside;
+            string inZ = (target == 1) ? null : ActiveRegion(), outZ = (target == 1) ? ActiveRegion() : null;
             Mesh curMesh = MeshOf(r);
             Mesh src = null;
             if (curMesh != null)
@@ -1078,6 +1404,7 @@ namespace ReforgedRedux
             if (src == null || !src.isReadable || src.subMeshCount != n || work.Length != n || !SkinOk(r, src))
             {
                 r.materials = centerIn ? inMats : outMats;
+                zoneSlots[r] = FillSlots(n, centerIn ? inZ : outZ);
                 return true;
             }
             try
@@ -1087,7 +1414,9 @@ namespace ReforgedRedux
                 List<BoneWeight> W = SkinWeights(src, r);
                 List<List<int>> subTris = new List<List<int>>();
                 List<Material> subMats = new List<Material>();
+                List<string> subZone = new List<string>();
                 Material[] whole = new Material[n];
+                string[] wholeZ = new string[n];
                 bool split = false;
                 for (int j = 0; j < n; j++)
                 {
@@ -1101,14 +1430,17 @@ namespace ReforgedRedux
                         ClipSoup(V, N, T, U, W, r.transform, -upDir, -cwHeight, keep1, keep2, drop2);
                         painted = keep2; stock = drop1; stock.AddRange(drop2);
                     }
-                    if (painted.Count > 0) { subTris.Add(painted); subMats.Add(inMats[j]); }
-                    if (stock.Count > 0) { subTris.Add(stock); subMats.Add(outMats[j]); }
+                    if (painted.Count > 0) { subTris.Add(painted); subMats.Add(inMats[j]); subZone.Add(inZ); }
+                    if (stock.Count > 0) { subTris.Add(stock); subMats.Add(outMats[j]); subZone.Add(outZ); }
                     if (painted.Count > 0 && stock.Count > 0) split = true;
-                    whole[j] = (painted.Count > 0 || (stock.Count == 0 && centerIn)) ? inMats[j] : outMats[j];
+                    bool wIn = painted.Count > 0 || (stock.Count == 0 && centerIn);
+                    whole[j] = wIn ? inMats[j] : outMats[j];
+                    wholeZ[j] = wIn ? inZ : outZ;
                 }
                 if (!split)
                 {
                     r.materials = whole;
+                    zoneSlots[r] = wholeZ;
                     return true;
                 }
                 Mesh nm = new Mesh();
@@ -1123,12 +1455,14 @@ namespace ReforgedRedux
                 nm.RecalculateBounds();
                 TrackSplit(r, nm);
                 r.materials = subMats.ToArray();
+                zoneSlots[r] = subZone.ToArray();
                 return true;
             }
             catch (Exception e)
             {
                 Debug.LogWarning("[ReforgedRedux] region split failed: " + e.Message);
                 r.materials = centerIn ? inMats : outMats;
+                zoneSlots[r] = FillSlots(n, centerIn ? inZ : outZ);
                 return true;
             }
         }
@@ -1150,10 +1484,12 @@ namespace ReforgedRedux
             m.SetFloat(IdSmooth, smooth);
         }
 
+        // Rebuild the paint on this part
         public void Rebuild()
         {
             if (part == null || excludedPart) return;
             ReleaseLeavers(false);
+            zoneSlots.Clear();
             if (!Active) { RestoreOriginals(); FixDecals(); return; }
             WeatherCache.PaintDetailCur = rdxPaintDetail;
             WeatherCache.TexSkipCur = rdxTexDetail;
@@ -1186,13 +1522,16 @@ namespace ReforgedRedux
             if (geomRegion && IsPlaneTok(regionPlace))
             {
                 float pfw, pfh;
-                if (!PlaneWorld(part.transform, regionPlace, out wdir, out cw, out pfw, out upDir, out cwHeight, out useHeight, out pfh)) geomRegion = false;
+                if (!PlaneWorld(part, regionPlace, out wdir, out cw, out pfw, out upDir, out cwHeight, out useHeight, out pfh)) geomRegion = false;
             }
             else if (geomRegion)
             {
                 Vector3 ldir; float lcut, lfade, lheight;
                 if (WeatherCache.RegionAxisDir(regionPlace, out ldir, out lcut, out lfade, out lheight))
                 {
+                    Quaternion tq = WeatherCache.TiltLocal(regionPlace, ldir, rs, part, part.transform);
+                    ldir = tq * ldir;
+                    upDir = part.transform.TransformDirection(tq * Vector3.up).normalized;
                     float rlo, rhi;
                     wdir = part.transform.TransformDirection(ldir).normalized;
                     RegionExtent(rs, wdir, out rlo, out rhi);
@@ -1226,7 +1565,7 @@ namespace ReforgedRedux
                     bool pickPaint = true;
                     if (pickMode)
                     {
-                        bool mtc = RelPath(r.transform, part.transform) + "#" + j == pickTarget;
+                        bool mtc = PieceKey(part, r) + "#" + j == pickTarget;
                         pickPaint = (rdxShineSpot == 2) || (rdxShineSpot == 1 ? !mtc : mtc);
                     }
                     if (pickPaint)
@@ -1289,7 +1628,21 @@ namespace ReforgedRedux
                     work[j] = m;
                 }
                 if (!AssignRegionSplit(r, work, pris, geomRegion, wdir, cw, upDir, cwHeight, useHeight, rdxShineSpot))
+                {
                     r.materials = work;
+                    string[] sl = new string[work.Length];
+                    for (int j = 0; j < sl.Length; j++)
+                    {
+                        bool painted = work[j] != null;
+                        if (pickMode)
+                        {
+                            bool mtc = PieceKey(part, r) + "#" + j == pickTarget;
+                            painted = painted && ((rdxShineSpot == 2) || (rdxShineSpot == 1 ? !mtc : mtc));
+                        }
+                        sl[j] = painted ? ActiveRegion() : null;
+                    }
+                    zoneSlots[r] = sl;
+                }
             }
 
             PadMaterials(rs);
@@ -1297,6 +1650,7 @@ namespace ReforgedRedux
             if (isFairing) lastRenderCount = ModelRenderCount();
         }
 
+        // Paint zones
         public class Zone
         {
             public string region = "whole";
@@ -1420,6 +1774,55 @@ namespace ReforgedRedux
             return m;
         }
 
+        readonly Dictionary<Renderer, string[]> zoneSlots = new Dictionary<Renderer, string[]>();
+        const string GeoSlot = "~geo";
+        static string[] FillSlots(int n, string z) { string[] a = new string[n]; for (int i = 0; i < n; i++) a[i] = z; return a; }
+        string ActiveRegion() { return string.IsNullOrEmpty(rdxRegion) ? "whole" : rdxRegion; }
+        static string ZoneName(string region) { return string.IsNullOrEmpty(region) ? "whole" : region; }
+
+        // Eraser
+        internal string ZoneAt(Renderer r, int slot, Vector3 wp)
+        {
+            string[] zs;
+            if (r == null || !zoneSlots.TryGetValue(r, out zs) || zs == null || slot < 0 || slot >= zs.Length) return null;
+            if (zs[slot] != GeoSlot) return zs[slot];
+            List<Zone> all = AllZones();
+            List<Renderer> rs = OwnRenderers();
+            for (int i = all.Count - 1; i >= 0; i--)
+            {
+                string rg = all[i].region;
+                if (rg != null && (rg.StartsWith("g") || IsPlaneTok(rg)) && InZone(ZoneGeoOf(rg, rs), wp)) return rg;
+            }
+            Zone w = all.Find(delegate(Zone z) { return ZoneName(z.region) == "whole"; });
+            return (w != null && w.HasContent) ? "whole" : null;
+        }
+
+        internal List<string> ZoneRegions()
+        {
+            List<string> l = new List<string>();
+            List<Zone> all = AllZones();
+            for (int i = 0; i < all.Count; i++) l.Add(ZoneName(all[i].region));
+            return l;
+        }
+
+        public bool EraseZone(string region)
+        {
+            if (string.IsNullOrEmpty(region)) return false;
+            bool hit = false;
+            if (ActiveRegion() == region && ActiveZone().HasContent)
+            {
+                rdxFinish = false; rdxColored = false; rdxStack = "";
+                hit = true;
+            }
+            List<Zone> ex = ParseZones(rdxZones);
+            if (ex.RemoveAll(delegate(Zone z) { return ZoneName(z.region) == region; }) > 0) hit = true;
+            if (!hit) return false;
+            rdxZones = SerZones(ex);
+            UpdateHeatBuff();
+            Rebuild();
+            return true;
+        }
+
         public void ClearWeatherAll()
         {
             rdxStack = "";
@@ -1430,6 +1833,7 @@ namespace ReforgedRedux
             UpdateHeatBuff();
             Rebuild();
         }
+        // Zone materials
         Material StockCopy(Material pristine)
         {
             Material m = new Material(pristine); created.Add(m); return m;
@@ -1567,7 +1971,14 @@ namespace ReforgedRedux
             for (int i = 0; i < m.Length; i++) if (m[i] > 0.02f) return true;
             return false;
         }
-        Material BuildSmoothFadeMaterial(Material baseMat, Zone z, float[] customMask)
+        string FadeKey(Renderer r, Mesh src, int slot, string region)
+        {
+            Vector3 a = r.transform.lossyScale, b = part.transform.lossyScale, sz = src.bounds.size;
+            sz = new Vector3(Mathf.Abs(sz.x * a.x / b.x), Mathf.Abs(sz.y * a.y / b.y), Mathf.Abs(sz.z * a.z / b.z));
+            return PieceKey(part, r) + "#" + slot + "|" + src.vertexCount + "|" + WeatherCache.ShapeStep(sz) + "|" + region;
+        }
+
+        Material BuildSmoothFadeMaterial(Material baseMat, Zone z, float[] customMask, string fadeKey)
         {
             Material m = new Material(baseMat); created.Add(m);
             if (IsGlass(m) && !isFairing) return m;
@@ -1588,7 +1999,7 @@ namespace ReforgedRedux
             {
                 Texture ob = m.HasProperty(IdBumpMap) ? m.GetTexture(IdBumpMap) : null;
                 Texture wantB;
-                Texture want = WeatherCache.Baked(orig, ob, stack, part, z.scale, out wantB, customMask);
+                Texture want = WeatherCache.Baked(orig, ob, stack, part, z.scale, out wantB, customMask, fadeKey);
                 Texture result = (want != null) ? want : orig;
                 if (rdxKeepShiny && WeatherCache.HasShiny(orig))
                 {
@@ -1621,9 +2032,58 @@ namespace ReforgedRedux
             return m;
         }
 
-        internal static bool IsPlaneTok(string t) { return t != null && t.StartsWith("pl|"); }
+        // Region planes
+        internal static bool IsPlaneTok(string t) { return t != null && (t.StartsWith("pl|") || t.StartsWith("pn|")); }
+        static bool IsSizedPlane(string t) { return t != null && t.StartsWith("pn|"); }
+        static bool IsGeoTok(string t) { return t != null && (t.StartsWith("g") || IsPlaneTok(t)); }
 
         static string F5(float f) { return f.ToString("0.#####", System.Globalization.CultureInfo.InvariantCulture); }
+
+        static void SizePlane(Vector3 n, float d, float fl, Vector3 mn, Vector3 sz, out Vector3 nq, out float dq, out float flq)
+        {
+            Vector3 a = Vector3.Scale(n, sz);
+            float k = a.magnitude;
+            if (k < 1e-8f) { nq = n; dq = d; flq = fl; return; }
+            nq = a / k;
+            dq = (d - Vector3.Dot(n, mn)) / k;
+            flq = fl / k;
+        }
+
+        static void UnsizePlane(Vector3 nq, float dq, float flq, Vector3 mn, Vector3 sz, out Vector3 n, out float d, out float fl)
+        {
+            Vector3 b = new Vector3(nq.x / sz.x, nq.y / sz.y, nq.z / sz.z);
+            float j = b.magnitude;
+            if (j < 1e-8f) { n = nq; d = dq; fl = flq; return; }
+            n = b / j;
+            d = (dq + Vector3.Dot(b, mn)) / j;
+            fl = flq / j;
+        }
+
+        internal static string SizedToken(Part p, string tok)
+        {
+            Vector3 n, u, mn, sz; float d, fl, hd, hf; bool useH;
+            if (tok == null || !tok.StartsWith("pl|") || !ParsePlane(tok, out n, out d, out fl, out useH, out u, out hd, out hf)) return null;
+            if (!PartBox(p, out mn, out sz)) return null;
+            SizePlane(n, d, fl, mn, sz, out n, out d, out fl);
+            string s = "pn|" + F5(n.x) + "," + F5(n.y) + "," + F5(n.z) + "," + F5(d) + "," + F5(fl);
+            if (useH)
+            {
+                SizePlane(u, hd, hf, mn, sz, out u, out hd, out hf);
+                s += "," + F5(u.x) + "," + F5(u.y) + "," + F5(u.z) + "," + F5(hd) + "," + F5(hf);
+            }
+            return s;
+        }
+
+        internal static bool PlaneLocal(Part p, string tok, out Vector3 n, out float d, out float fl, out bool useH, out Vector3 u, out float hd, out float hf)
+        {
+            if (!ParsePlane(tok, out n, out d, out fl, out useH, out u, out hd, out hf)) return false;
+            if (!IsSizedPlane(tok)) return true;
+            Vector3 mn, sz;
+            if (!PartBox(p, out mn, out sz)) return false;
+            UnsizePlane(n, d, fl, mn, sz, out n, out d, out fl);
+            if (useH) UnsizePlane(u, hd, hf, mn, sz, out u, out hd, out hf);
+            return true;
+        }
 
         internal static bool ParsePlane(string tok, out Vector3 n, out float d, out float fl, out bool useH, out Vector3 u, out float hd, out float hf)
         {
@@ -1658,11 +2118,12 @@ namespace ReforgedRedux
             return s;
         }
 
-        internal static bool PlaneWorld(Transform t, string tok, out Vector3 wdir, out float cw, out float fw, out Vector3 upW, out float cwH, out bool useH, out float fhW)
+        internal static bool PlaneWorld(Part p, string tok, out Vector3 wdir, out float cw, out float fw, out Vector3 upW, out float cwH, out bool useH, out float fhW)
         {
+            Transform t = p.transform;
             wdir = Vector3.up; cw = 0f; fw = 0f; upW = t.up; cwH = 0f; fhW = 0f;
             Vector3 n, u; float d, fl, hd, hf;
-            if (!ParsePlane(tok, out n, out d, out fl, out useH, out u, out hd, out hf)) return false;
+            if (!PlaneLocal(p, tok, out n, out d, out fl, out useH, out u, out hd, out hf)) return false;
             wdir = t.TransformVector(n).normalized;
             cw = Vector3.Dot(t.TransformPoint(n * d), wdir);
             fw = Mathf.Max(0f, Vector3.Dot(t.TransformPoint(n * (d + fl)), wdir) - cw);
@@ -1694,12 +2155,15 @@ namespace ReforgedRedux
             if (IsPlaneTok(region))
             {
                 Vector3 pu;
-                if (!PlaneWorld(part.transform, region, out wdir, out cw, out fadeAxisW, out pu, out cwHeight, out useHeight, out fadeHeightW)) return false;
+                if (!PlaneWorld(part, region, out wdir, out cw, out fadeAxisW, out pu, out cwHeight, out useHeight, out fadeHeightW)) return false;
                 if (useHeight) upDir = pu;
                 return true;
             }
             Vector3 ldir; float lcut, lfade, lheight;
             if (!WeatherCache.RegionAxisDir(region, out ldir, out lcut, out lfade, out lheight)) return false;
+            Quaternion tq = WeatherCache.TiltLocal(region, ldir, rs, part, part.transform);
+            ldir = tq * ldir;
+            upDir = part.transform.TransformDirection(tq * part.transform.InverseTransformDirection(upDir)).normalized;
             float rlo, rhi;
             wdir = part.transform.TransformDirection(ldir).normalized;
             RegionExtent(rs, wdir, out rlo, out rhi);
@@ -1716,6 +2180,32 @@ namespace ReforgedRedux
             return true;
         }
 
+        internal string AxisPlaneToken(Vector3 wdir, Vector3 upW, float lcut, float lfade, float lheight)
+        {
+            if (part == null) return null;
+            List<Renderer> rs = OwnRenderers();
+            float lo, hi;
+            RegionExtent(rs, wdir, out lo, out hi);
+            if (hi - lo < 1e-5f) return null;
+            float cw = lo + lcut * (hi - lo);
+            float fw = lfade * Mathf.Max(1e-4f, hi - cw);
+            bool useH = false; float cwH = 0f, fhW = 0f;
+            if (lheight < 0.999f)
+            {
+                float vlo, vhi;
+                RegionExtent(rs, upW, out vlo, out vhi);
+                if (vhi - vlo > 1e-5f)
+                {
+                    useH = true;
+                    cwH = vlo + lheight * (vhi - vlo);
+                    fhW = lfade * Mathf.Max(1e-4f, cwH - vlo);
+                }
+            }
+            string abs = PlaneToken(part.transform, wdir, cw, fw, useH, upW, cwH, fhW);
+            string sized = SizedToken(part, abs);
+            return sized ?? abs;
+        }
+
         class ZoneGeo { public bool ok, useH; public Vector3 wdir, up; public float cw, cwH, faW, fhW; }
         readonly Dictionary<string, ZoneGeo> zoneGeoCache = new Dictionary<string, ZoneGeo>();
 
@@ -1730,6 +2220,7 @@ namespace ReforgedRedux
             return g;
         }
 
+        // Several zones on one part, newest on top
         void RebuildMulti(List<Zone> extras)
         {
             zoneGeoCache.Clear();
@@ -1754,17 +2245,12 @@ namespace ReforgedRedux
                 bool canSplit = curMesh != null && src != null && src.isReadable && pris.Length > 0 && src.subMeshCount == pris.Length && SkinOk(r, src);
                 bool singleSub = canSplit && pris.Length == 1 && pris[0] != null;
 
-                List<Zone> geo = zones.FindAll(delegate(Zone z) { return z.region != null && (z.region.StartsWith("g") || IsPlaneTok(z.region)); });
-                List<Zone> pick = zones.FindAll(delegate(Zone z) { return z.region != null && z.region.StartsWith("pick|"); });
+                string pkey = "pick|" + PieceKey(part, r) + "#";
+                List<Zone> layers = zones.FindAll(delegate(Zone z) { return IsGeoTok(z.region) || (z.region != null && z.region.StartsWith(pkey)); });
+                List<Zone> geo = layers.FindAll(delegate(Zone z) { return IsGeoTok(z.region); });
+                bool pickHere = layers.Count > geo.Count;
 
-                bool hasPickHere = false;
-                for (int j = 0; j < pris.Length && !hasPickHere; j++)
-                {
-                    string pk = "pick|" + RelPath(r.transform, part.transform) + "#" + j;
-                    if (pick.Exists(delegate(Zone z) { return z.region == pk; })) hasPickHere = true;
-                }
-
-                if (geo.Count > 0 && canSplit && !hasPickHere)
+                if (geo.Count > 0 && canSplit)
                 {
                     try
                     {
@@ -1772,7 +2258,7 @@ namespace ReforgedRedux
                         MeshToLists(src, out V, out N, out T, out U, out tris);
                         List<BoneWeight> W = SkinWeights(src, r);
 
-                        bool allFaded = singleSub && geo.Count > 0 && pick.Count == 0 && U != null && U.Count == V.Count;
+                        bool allFaded = singleSub && !pickHere && U != null && U.Count == V.Count;
                         for (int z = 0; z < geo.Count && allFaded; z++)
                         {
                             ZoneGeo zg = ZoneGeoOf(geo[z].region, rs);
@@ -1806,22 +2292,35 @@ namespace ReforgedRedux
                                     cm = WeatherCache.RasterMask(U, wv, zreg);
                                     WeatherCache.PutFadeMask(fmBase + geo[z].region, cm);
                                 }
-                                combined = BuildSmoothFadeMaterial(combined, geo[z], MaskUsable(cm) ? cm : null);
+                                combined = BuildSmoothFadeMaterial(combined, geo[z], MaskUsable(cm) ? cm : null, FadeKey(r, src, 0, geo[z].region));
                             }
                             r.materials = new Material[] { combined };
+                            zoneSlots[r] = new string[] { GeoSlot };
                             continue;
                         }
                         List<List<int>> subTris = new List<List<int>>();
                         List<Material> subMats = new List<Material>();
-                        geo.Reverse();
+                        List<string> subZone = new List<string>();
+                        string restZ = (baseZone != null && baseZone.HasContent) ? "base" : ((whole != null && whole.HasContent) ? "whole" : null);
+                        List<Zone> order = new List<Zone>(layers);
+                        order.Reverse();
                         for (int j = 0; j < pris.Length; j++)
                         {
                             List<int> pool = (pris.Length == 1) ? tris : new List<int>(src.GetTriangles(j));
-                            if (pris[j] == null) { if (pool.Count > 0) { subTris.Add(pool); subMats.Add(null); } continue; }
+                            if (pris[j] == null) { if (pool.Count > 0) { subTris.Add(pool); subMats.Add(null); subZone.Add(null); } continue; }
                             bool fadedHere = false;
-                            for (int z = 0; z < geo.Count; z++)
+                            string slotKey = pkey + j;
+                            for (int z = 0; z < order.Count && pool.Count > 0; z++)
                             {
-                                ZoneGeo zg = ZoneGeoOf(geo[z].region, rs);
+                                Zone lay = order[z];
+                                if (!IsGeoTok(lay.region))
+                                {
+                                    if (lay.region != slotKey) continue;
+                                    subTris.Add(pool); subMats.Add(BuildZoneMaterial(pris[j], MergeBase(whole, lay))); subZone.Add(lay.region);
+                                    pool = new List<int>();
+                                    break;
+                                }
+                                ZoneGeo zg = ZoneGeoOf(lay.region, rs);
                                 if (!zg.ok) continue;
                                 Vector3 wdir = zg.wdir, upDir = zg.up; float cw = zg.cw, cwH = zg.cwH, fadeAxisW = zg.faW, fadeHeightW = zg.fhW; bool useH = zg.useH;
                                 List<int> keep = new List<int>(), drop = new List<int>();
@@ -1835,11 +2334,11 @@ namespace ReforgedRedux
                                 }
                                 pool = drop;
                                 if (painted.Count == 0) continue;
-                                Zone mz = MergeBase(whole, geo[z]);
+                                Zone mz = MergeBase(whole, lay);
                                 if (fadeAxisW > 1e-4f && U != null && U.Count == V.Count)
                                 {
                                     float[] cm;
-                                    string fsKey = "fs|" + src.GetInstanceID() + "|" + geo[z].region + "#" + j;
+                                    string fsKey = "fs|" + src.GetInstanceID() + "|" + lay.region + "#" + j;
                                     if (!WeatherCache.TryFadeMask(fsKey, out cm))
                                     {
                                         List<float> wv = new List<float>(V.Count);
@@ -1854,10 +2353,11 @@ namespace ReforgedRedux
                                         WeatherCache.PutFadeMask(fsKey, cm);
                                     }
                                     Material baseMat = (whole != null && whole.HasContent) ? BuildZoneMaterial(pris[j], whole) : pris[j];
-                                    subTris.Add(painted); subMats.Add(BuildSmoothFadeMaterial(baseMat, geo[z], MaskUsable(cm) ? cm : null));
+                                    subTris.Add(painted); subMats.Add(BuildSmoothFadeMaterial(baseMat, lay, MaskUsable(cm) ? cm : null, FadeKey(r, src, j, lay.region)));
+                                    subZone.Add(lay.region);
                                     fadedHere = true;
                                 }
-                                else { subTris.Add(painted); subMats.Add(BuildZoneMaterial(pris[j], mz)); }
+                                else { subTris.Add(painted); subMats.Add(BuildZoneMaterial(pris[j], mz)); subZone.Add(lay.region); }
                             }
                             if (pool.Count > 0)
                             {
@@ -1866,6 +2366,7 @@ namespace ReforgedRedux
                                               : (fadedHere ? BlitStock(pris[j]) : StockCopy(pris[j]));
                                 subTris.Add(pool);
                                 subMats.Add(rest);
+                                subZone.Add(restZ);
                             }
                         }
                         if (subTris.Count == 0)
@@ -1873,6 +2374,7 @@ namespace ReforgedRedux
                             Material[] sc = new Material[pris.Length];
                             for (int j = 0; j < pris.Length; j++) sc[j] = (pris[j] != null) ? StockCopy(pris[j]) : null;
                             r.materials = sc;
+                            zoneSlots[r] = new string[sc.Length];
                             continue;
                         }
                         Mesh nm = new Mesh();
@@ -1887,35 +2389,34 @@ namespace ReforgedRedux
                         nm.RecalculateBounds();
                         TrackSplit(r, nm);
                         r.materials = subMats.ToArray();
+                        zoneSlots[r] = subZone.ToArray();
                     }
                     catch (Exception e) { Debug.LogWarning("[ReforgedRedux] multi-zone split failed: " + e.Message); }
                 }
-                else if (pick.Count > 0)
-                {
-                    Material[] work = new Material[pris.Length];
-                    for (int j = 0; j < pris.Length; j++)
-                    {
-                        if (pris[j] == null) { work[j] = null; continue; }
-                        string key = "pick|" + RelPath(r.transform, part.transform) + "#" + j;
-                        Zone pz = pick.Find(delegate(Zone z) { return z.region == key; });
-                        if (pz != null) work[j] = BuildZoneMaterial(pris[j], MergeBase(whole, pz));
-                        else { Zone lz = (baseZone != null && baseZone.HasContent) ? MergeBase(whole, baseZone) : whole; work[j] = (lz != null && lz.HasContent) ? BuildZoneMaterial(pris[j], lz) : StockCopy(pris[j]); }
-                    }
-                    r.materials = work;
-                }
                 else
                 {
-                    Zone gz = null;
-                    for (int z = geo.Count - 1; z >= 0 && gz == null; z--)
-                        if (InZone(ZoneGeoOf(geo[z].region, rs), r.bounds.center)) gz = geo[z];
-                    Zone lz = (gz != null) ? MergeBase(whole, gz) : ((baseZone != null && baseZone.HasContent) ? MergeBase(whole, baseZone) : whole);
                     Material[] work = new Material[pris.Length];
+                    string[] sl = new string[pris.Length];
+                    string restZ = (baseZone != null && baseZone.HasContent) ? "base" : ((whole != null && whole.HasContent) ? "whole" : null);
+                    Zone rz = (baseZone != null && baseZone.HasContent) ? MergeBase(whole, baseZone) : whole;
+                    bool rzOn = rz != null && rz.HasContent;
+                    Vector3 cen = r.bounds.center;
                     for (int j = 0; j < pris.Length; j++)
                     {
                         if (pris[j] == null) { work[j] = null; continue; }
-                        work[j] = (lz != null && lz.HasContent) ? BuildZoneMaterial(pris[j], lz) : StockCopy(pris[j]);
+                        Zone hit = null;
+                        string slotKey = pkey + j;
+                        for (int z = layers.Count - 1; z >= 0 && hit == null; z--)
+                        {
+                            Zone lay = layers[z];
+                            if (IsGeoTok(lay.region)) { if (InZone(ZoneGeoOf(lay.region, rs), cen)) hit = lay; }
+                            else if (lay.region == slotKey) hit = lay;
+                        }
+                        if (hit != null) { work[j] = BuildZoneMaterial(pris[j], MergeBase(whole, hit)); sl[j] = hit.region; }
+                        else { work[j] = rzOn ? BuildZoneMaterial(pris[j], rz) : StockCopy(pris[j]); sl[j] = rzOn ? restZ : null; }
                     }
                     r.materials = work;
+                    zoneSlots[r] = sl;
                 }
             }
             PadMaterials(rs);
@@ -1923,6 +2424,7 @@ namespace ReforgedRedux
             if (isFairing) lastRenderCount = ModelRenderCount();
         }
 
+        // Paint actions
         public void SetFinish(float metal, float smooth)
         {
             if (ActiveTuShader() == null)
@@ -2020,6 +2522,9 @@ namespace ReforgedRedux
         public void ClearAll()
         {
             rdxFinish = false; rdxColored = false; rdxStack = ""; rdxZones = "";
+            rdxRegion = "whole"; rdxShineSpot = 0; rdxScale = 1f;
+            rdxMetal = 0f; rdxSmooth = 0f; rdxR = 1f; rdxG = 1f; rdxB = 1f; rdxColorMode = 0;
+            rdxKeepShiny = false; rdxPaintDetail = 1f; rdxTexDetail = true;
             UpdateHeatBuff();
             Rebuild();
         }
@@ -2124,12 +2629,20 @@ namespace ReforgedRedux
                 z.stack = string.IsNullOrEmpty(z.stack) ? entry : z.stack + ";" + entry;
             });
         }
+        // Heat tiles: weight and heat tolerance
+        internal static readonly HashSet<string> HeatTex = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         static bool HasTiles(string stack)
         {
             if (string.IsNullOrEmpty(stack)) return false;
             string[] es = stack.Split(';');
             for (int i = 0; i < es.Length; i++)
+            {
                 if (es[i].StartsWith("tiles:") || es[i].StartsWith("tilesw:")) return true;
+                if (HeatTex.Count == 0) continue;
+                int c = es[i].IndexOf(':');
+                if (HeatTex.Contains(c > 0 ? es[i].Substring(0, c) : es[i])) return true;
+            }
             return false;
         }
 
@@ -2138,39 +2651,189 @@ namespace ReforgedRedux
             return g.ok && Vector3.Dot(p, g.wdir) >= g.cw && (!g.useH || Vector3.Dot(p, g.up) <= g.cwH);
         }
 
-        float TileArea(List<Zone> tz)
+        static readonly Dictionary<string, float[][]> exposureCache = new Dictionary<string, float[][]>();
+        static readonly HashSet<string> exposureLogged = new HashSet<string>();
+
+        Renderer PrefabTwin(Part prefab, Renderer r, Mesh m, Renderer[] pall, HashSet<Renderer> used)
+        {
+            Transform pt = prefab.transform.Find(RelPath(r.transform, part.transform));
+            Renderer pr = (pt != null) ? pt.GetComponent<Renderer>() : null;
+            if (pr != null && !used.Contains(pr) && SameShape(MeshOf(pr), m)) return pr;
+            Renderer sameMesh = null, sameName = null;
+            for (int i = 0; i < pall.Length; i++)
+            {
+                Renderer c = pall[i];
+                if (c == null || used.Contains(c)) continue;
+                Mesh cm = MeshOf(c);
+                bool same = object.ReferenceEquals(cm, m);
+                if (same && c.name == r.name) return c;
+                if (same && sameMesh == null) sameMesh = c;
+                if (!same && sameName == null && c.name == r.name && SameShape(cm, m)) sameName = c;
+            }
+            return (sameMesh != null) ? sameMesh : sameName;
+        }
+
+        static bool SameShape(Mesh a, Mesh b)
+        {
+            if (object.ReferenceEquals(a, b)) return true;
+            if (a == null || b == null || a.vertexCount != b.vertexCount || a.subMeshCount != b.subMeshCount) return false;
+            for (int s = 0; s < a.subMeshCount; s++) if (a.GetIndexCount(s) != b.GetIndexCount(s)) return false;
+            return true;
+        }
+
+        static string MatKey(Matrix4x4 m)
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            for (int i = 0; i < 12; i++) sb.Append(Mathf.RoundToInt(m[i] * 1000f)).Append(',');
+            return sb.ToString();
+        }
+
+        float[][] TileExposure(List<Renderer> live, List<Mesh> meshes)
+        {
+            Part prefab = (part.partInfo != null) ? part.partInfo.partPrefab : null;
+            string pname = (part.partInfo != null) ? part.partInfo.name : part.name;
+            List<Matrix4x4> mats = new List<Matrix4x4>();
+            bool[] fromPrefab = new bool[live.Count];
+            int mapped = 0;
+            Renderer[] pall = (prefab != null) ? prefab.GetComponentsInChildren<Renderer>(true) : new Renderer[0];
+            HashSet<Renderer> used = new HashSet<Renderer>();
+            Matrix4x4 pw = (prefab != null) ? prefab.transform.worldToLocalMatrix : Matrix4x4.identity;
+            Matrix4x4 iw = part.transform.worldToLocalMatrix;
+            for (int i = 0; i < live.Count; i++)
+            {
+                Renderer pr = (prefab != null) ? PrefabTwin(prefab, live[i], meshes[i], pall, used) : null;
+                if (pr != null) { used.Add(pr); fromPrefab[i] = true; mapped++; mats.Add(pw * pr.transform.localToWorldMatrix); }
+                else mats.Add(iw * live[i].transform.localToWorldMatrix);
+            }
+            System.Text.StringBuilder kb = new System.Text.StringBuilder(pname);
+            for (int i = 0; i < live.Count; i++)
+            {
+                Bounds mb = meshes[i].bounds;
+                kb.Append('|').Append(RelPath(live[i].transform, part.transform)).Append('#').Append(meshes[i].GetInstanceID())
+                  .Append(':').Append(meshes[i].vertexCount).Append(':').Append(Mathf.RoundToInt((mb.size.x + mb.size.y * 3f + mb.size.z * 7f + mb.center.x * 11f + mb.center.y * 13f + mb.center.z * 17f) * 1000f));
+                if (!fromPrefab[i]) kb.Append('@').Append(MatKey(mats[i]));
+            }
+            string key = kb.ToString();
+            float[][] res;
+            if (exposureCache.TryGetValue(key, out res)) return res;
+
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            List<float> v = new List<float>();
+            List<int> tri = new List<int>();
+            int[] triStart = new int[live.Count + 1];
+            for (int i = 0; i < live.Count; i++)
+            {
+                triStart[i] = tri.Count / 3;
+                Mesh m = meshes[i];
+                Matrix4x4 mx = mats[i];
+                bool flip = mx.determinant < 0f;
+                int vb = v.Count / 3;
+                Vector3[] vs = m.vertices;
+                for (int k = 0; k < vs.Length; k++) { Vector3 p = mx.MultiplyPoint3x4(vs[k]); v.Add(p.x); v.Add(p.y); v.Add(p.z); }
+                for (int sub = 0; sub < m.subMeshCount; sub++)
+                {
+                    int[] st = m.GetTriangles(sub);
+                    for (int k = 0; k + 2 < st.Length; k += 3)
+                    {
+                        tri.Add(vb + st[k]);
+                        if (flip) { tri.Add(vb + st[k + 2]); tri.Add(vb + st[k + 1]); }
+                        else { tri.Add(vb + st[k + 1]); tri.Add(vb + st[k + 2]); }
+                    }
+                }
+            }
+            triStart[live.Count] = tri.Count / 3;
+            float[] e = null;
+            try { e = TileRays.Exposure(v.ToArray(), tri.ToArray()); }
+            catch (Exception ex) { Debug.LogWarning("[ReforgedRedux] heat tile exposure failed on " + pname + ": " + ex.Message); }
+            if (e != null)
+            {
+                res = new float[live.Count][];
+                for (int i = 0; i < live.Count; i++)
+                {
+                    res[i] = new float[triStart[i + 1] - triStart[i]];
+                    Array.Copy(e, triStart[i], res[i], 0, res[i].Length);
+                }
+            }
+            if (exposureCache.Count > 512) exposureCache.Clear();
+            exposureCache[key] = res;
+            if (exposureLogged.Add(pname))
+            {
+                float sum = 0f; if (e != null) for (int i = 0; i < e.Length; i++) sum += e[i];
+                Debug.Log("[ReforgedRedux] heat tile exposure " + pname + ": " + (tri.Count / 3) + " tris, "
+                    + (e != null ? (sum / Mathf.Max(1, e.Length)).ToString("0.00") + " avg exposed" : "skipped (too many triangles)")
+                    + ", " + (mapped == live.Count ? "prefab" : (mapped == 0 ? "live" : "mixed (" + mapped + "/" + live.Count + " prefab)")) + " geometry, " + sw.ElapsedMilliseconds + " ms");
+            }
+            return res;
+        }
+
+        float TileArea(List<Zone> zones)
         {
             List<Renderer> rs = OwnRenderers();
-            bool whole = tz.Exists(delegate(Zone z) { return string.IsNullOrEmpty(z.region) || z.region == "whole" || z.region == "base"; });
-            List<ZoneGeo> geo = new List<ZoneGeo>();
+            Zone whole = zones.Find(delegate(Zone z) { return string.IsNullOrEmpty(z.region) || z.region == "whole"; });
+            Zone baseZ = zones.Find(delegate(Zone z) { return z.region == "base"; });
+            bool wholeTiles = whole != null && HasTiles(whole.stack);
+            bool restTiles = wholeTiles || (baseZ != null && HasTiles(baseZ.stack));
+            List<Zone> layers = zones.FindAll(delegate(Zone z) { return IsGeoTok(z.region) || (z.region != null && z.region.StartsWith("pick|")); });
+            ZoneGeo[] lg = new ZoneGeo[layers.Count];
+            bool[] lt = new bool[layers.Count];
+            bool geoTiles = false, anyTiles = restTiles;
             zoneGeoCache.Clear();
-            for (int i = 0; i < tz.Count; i++)
-                if (tz[i].region != null && (tz[i].region.StartsWith("g") || IsPlaneTok(tz[i].region))) geo.Add(ZoneGeoOf(tz[i].region, rs));
+            for (int i = 0; i < layers.Count; i++)
+            {
+                if (IsGeoTok(layers[i].region)) lg[i] = ZoneGeoOf(layers[i].region, rs);
+                lt[i] = wholeTiles || HasTiles(layers[i].stack);
+                if (lt[i]) { anyTiles = true; if (lg[i] != null) geoTiles = true; }
+            }
             zoneGeoCache.Clear();
-            float total = 0f;
+            if (!anyTiles) return 0f;
+            List<Renderer> live = new List<Renderer>();
+            List<Mesh> liveMesh = new List<Mesh>();
             for (int i = 0; i < rs.Count; i++)
             {
                 Renderer r = rs[i];
+                if (r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
                 Mesh om;
                 Mesh m = (origMesh.TryGetValue(r, out om) && om != null) ? om : MeshOf(r);
                 if (m == null || !m.isReadable) continue;
+                live.Add(r); liveMesh.Add(m);
+            }
+            float[][] expo = TileExposure(live, liveMesh);
+            float total = 0f;
+            for (int i = 0; i < live.Count; i++)
+            {
+                Renderer r = live[i];
+                Mesh m = liveMesh[i];
+                float[] ex = (expo != null) ? expo[i] : null;
+                int triBase = 0;
                 Vector3[] vs = m.vertices;
                 Transform t = r.transform;
-                string rp = RelPath(r.transform, part.transform);
+                string pkey = "pick|" + PieceKey(part, r) + "#";
                 for (int sub = 0; sub < m.subMeshCount; sub++)
                 {
-                    string pk = "pick|" + rp + "#" + sub;
-                    bool all = whole || tz.Exists(delegate(Zone z) { return z.region == pk; });
-                    if (!all && geo.Count == 0) continue;
                     int[] tri = m.GetTriangles(sub);
+                    int subBase = triBase;
+                    triBase += tri.Length / 3;
+                    string slotKey = pkey + sub;
+                    bool maybe = restTiles || geoTiles;
+                    for (int z = 0; z < layers.Count && !maybe; z++) if (lt[z] && layers[z].region == slotKey) maybe = true;
+                    if (!maybe) continue;
                     for (int k = 0; k + 2 < tri.Length; k += 3)
                     {
                         Vector3 a = t.TransformPoint(vs[tri[k]]), b = t.TransformPoint(vs[tri[k + 1]]), c = t.TransformPoint(vs[tri[k + 2]]);
-                        float area = Vector3.Cross(b - a, c - a).magnitude * 0.5f;
-                        if (all) { total += area; continue; }
                         Vector3 cen = (a + b + c) / 3f;
-                        for (int g = 0; g < geo.Count; g++)
-                            if (InZone(geo[g], cen)) { total += area; break; }
+                        bool tiled = restTiles;
+                        for (int z = layers.Count - 1; z >= 0; z--)
+                        {
+                            if (lg[z] != null) { if (!InZone(lg[z], cen)) continue; }
+                            else if (layers[z].region != slotKey) continue;
+                            tiled = lt[z];
+                            break;
+                        }
+                        if (!tiled) continue;
+                        float area = Vector3.Cross(b - a, c - a).magnitude * 0.5f;
+                        int ti = subBase + k / 3;
+                        if (ex != null && ti < ex.Length) area *= ex[ti];
+                        total += area;
                     }
                 }
             }
@@ -2181,13 +2844,13 @@ namespace ReforgedRedux
         void UpdateHeatBuff(bool notify)
         {
             if (part == null) return;
-            List<Zone> tz = (RealismOverhaul || excludedPart) ? new List<Zone>() : AllZones().FindAll(delegate(Zone z) { return HasTiles(z.stack); });
-            bool heat = tz.Count > 0;
+            List<Zone> az = (RealismOverhaul || excludedPart) ? new List<Zone>() : AllZones();
+            bool heat = az.Exists(delegate(Zone z) { return HasTiles(z.stack); });
             SetHeatBuff(heat && HeatTileHeat);
             float mass = 0f;
             if (heat && HeatTileWeight)
             {
-                try { mass = TileArea(tz) * TileKgPerM2 / 1000f; }
+                try { mass = TileArea(az) * TileKgPerM2 / 1000f; }
                 catch { mass = 0f; }
             }
             BaseField tf = Fields["rdxTileMass"];
@@ -2201,22 +2864,25 @@ namespace ReforgedRedux
 
         void SetHeatBuff(bool on)
         {
-            const double K = 2.5;
+            const double K = 2.5, Cap = 3300.0;
             if (on && !rdxHeatOn)
             {
-                part.maxTemp *= K;
-                part.skinMaxTemp *= K;
+                heatBaseMax = part.maxTemp;
+                heatBaseSkin = part.skinMaxTemp;
+                part.maxTemp = Math.Max(heatBaseMax, Math.Min(heatBaseMax * K, Cap));
+                part.skinMaxTemp = Math.Max(heatBaseSkin, Math.Min(heatBaseSkin * K, Cap));
                 rdxHeatMax = part.maxTemp;
                 rdxHeatSkin = part.skinMaxTemp;
                 rdxHeatOn = true;
             }
             else if (!on && rdxHeatOn)
             {
-                if (Math.Abs(part.maxTemp - rdxHeatMax) < 1e-6) part.maxTemp = rdxHeatMax / K;
-                if (Math.Abs(part.skinMaxTemp - rdxHeatSkin) < 1e-6) part.skinMaxTemp = rdxHeatSkin / K;
+                if (Math.Abs(part.maxTemp - rdxHeatMax) < 1e-6) part.maxTemp = heatBaseMax;
+                if (Math.Abs(part.skinMaxTemp - rdxHeatSkin) < 1e-6) part.skinMaxTemp = heatBaseSkin;
                 rdxHeatOn = false;
             }
         }
+        double heatBaseMax, heatBaseSkin;
 
         static bool massDirty;
         internal static void FlushMassChange()
@@ -2241,6 +2907,7 @@ namespace ReforgedRedux
     [KSPAddon(KSPAddon.Startup.Flight, false)]
     public class ReforgedPainterFlight : ReforgedPainter { }
 
+    // The painter window and tools
     public class ReforgedPainter : MonoBehaviour
     {
         static readonly string[] FinLabels = { "Matte", "Semi-Gloss", "Satin", "Metallic Paint", "Brushed Metal", "Chrome (Mirror)", "Light Chrome" };
@@ -2290,6 +2957,7 @@ namespace ReforgedRedux
                                                    "Worn Steel", "Metal Grid", "Grimy Metal" };
 
         static bool customScanned;
+        // Custom textures
         void EnsureCustomScan()
         {
             if (customScanned || GameDatabase.Instance == null) return;
@@ -2371,7 +3039,7 @@ namespace ReforgedRedux
 
         bool regWhole = true;
         int regAxis = 1;
-        int regShineSpot = 0;
+        int regShineSpot = 2;
         bool coversOpen;
         float regCut = 0.4f;
         bool regCraft;
@@ -2380,7 +3048,8 @@ namespace ReforgedRedux
         float regStrength = 1f;
         float regPatScale = 1f;
         string dirtSearch = "";
-        string regCutBuf, regHeightBuf, regFadeBuf, regStrBuf, regScaleBuf;
+        string regCutBuf, regHeightBuf, regFadeBuf, regStrBuf, regScaleBuf, regRotBuf, regRot2Buf;
+        float regRot, regRot2;
         int heatVariant;
         bool showOverlay = true;
         static bool showHints = true;
@@ -2399,7 +3068,7 @@ namespace ReforgedRedux
         float setContentH;
         long cacheBytes = -1;
         float cacheBytesAt;
-        static readonly int[] CacheLimits = { 0, 500, 1024, 2048, 5120 };
+        static readonly int[] CacheLimits = { 250, 500, 1024, 2048, 5120, -1 };
 
         static string SizeText(long bytes)
         {
@@ -2410,17 +3079,75 @@ namespace ReforgedRedux
 
         static string LimitText(int mb)
         {
-            if (mb <= 0) return Loc.T("#RDX_NoLimit", "No limit");
+            if (mb <= 0) return Loc.T("#RDX_CacheOff", "Off");
             return (mb >= 1024) ? (mb / 1024) + " GB" : mb + " MB";
         }
 
+        // Texture settings (REDUX_TEXTURE)
         internal static void EnsureSettings()
         {
             if (!presetsLoaded) { LoadPresets(); presetsLoaded = true; }
+            if (!texCfgLoaded) LoadTexCfg();
+        }
+
+        static readonly Dictionary<string, int> texShine = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        static bool texCfgLoaded;
+
+        static void LoadTexCfg()
+        {
+            if (GameDatabase.Instance == null) return;
+            texCfgLoaded = true;
+            ModuleReforged.HeatTex.Clear();
+            texShine.Clear();
+            ConfigNode[] nodes = GameDatabase.Instance.GetConfigNodes("REDUX_TEXTURE");
+            for (int i = 0; i < nodes.Length; i++)
+            {
+                string nm = nodes[i].GetValue("name");
+                if (string.IsNullOrEmpty(nm)) continue;
+                nm = nm.Trim();
+                bool heat;
+                string hv = nodes[i].GetValue("heatShield");
+                if (hv != null && bool.TryParse(hv.Trim(), out heat) && heat) ModuleReforged.HeatTex.Add(nm);
+                string sv = nodes[i].GetValue("shine");
+                if (string.IsNullOrEmpty(sv)) continue;
+                int f = FinishIndex(sv);
+                if (f >= 0) texShine[nm] = f;
+                else Debug.LogWarning("[ReforgedRedux] texture settings for " + nm + ": unknown shine '" + sv + "', using no shine");
+            }
+            if (nodes.Length > 0)
+                Debug.Log("[ReforgedRedux] texture settings: " + ModuleReforged.HeatTex.Count + " heat shield, " + texShine.Count + " with shine");
+        }
+
+        static string Squash(string s)
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            for (int i = 0; i < s.Length; i++) if (char.IsLetterOrDigit(s[i])) sb.Append(char.ToLowerInvariant(s[i]));
+            return sb.ToString();
+        }
+
+        static int FinishIndex(string s)
+        {
+            string k = Squash(s);
+            if (k.Length == 0) return -1;
+            for (int i = 0; i < FinLabels.Length; i++) if (Squash(FinLabels[i]) == k) return i;
+            for (int i = 0; i < FinLabels.Length; i++) if (Squash(FinLabels[i]).StartsWith(k)) return i;
+            return -1;
+        }
+
+        static void OpenTexFolder()
+        {
+            try
+            {
+                string dir = System.IO.Path.GetFullPath(KSPUtil.ApplicationRootPath + "GameData/ReforgedRedux/Weather");
+                if (!System.IO.Directory.Exists(dir)) System.IO.Directory.CreateDirectory(dir);
+                Application.OpenURL(new Uri(dir).AbsoluteUri);
+            }
+            catch (Exception e) { Debug.LogWarning("[ReforgedRedux] could not open the texture folder: " + e.Message); }
         }
         bool capLocked;
         const string CapLockId = "ReforgedReduxKeyCapture";
 
+        // Keybinds
         class KeyBind
         {
             public string id; public KeyCode key, defKey; public bool ctrl, shift, alt;
@@ -2433,7 +3160,8 @@ namespace ReforgedRedux
             new KeyBind("resetBrush", KeyCode.None),
             new KeyBind("toggleMenu", KeyCode.None),
             new KeyBind("pick", KeyCode.Mouse2),
-            new KeyBind("pin", KeyCode.Mouse1)
+            new KeyBind("pin", KeyCode.Mouse1),
+            new KeyBind("erase", KeyCode.O)
         };
         static KeyBind Bind(string id) { for (int i = 0; i < binds.Length; i++) if (binds[i].id == id) return binds[i]; return null; }
 
@@ -2447,6 +3175,7 @@ namespace ReforgedRedux
                 case "resetBrush": return Loc.T("#RDX_KeyResetBrush", "Reset brush to stock");
                 case "pick": return Loc.T("#RDX_KeyPick", "Pick piece");
                 case "pin": return Loc.T("#RDX_KeyPin", "Pin preview");
+                case "erase": return Loc.T("#RDX_KeyErase", "Erase paint");
                 default: return Loc.T("#RDX_KeyToggleMenu", "Show / hide menu");
             }
         }
@@ -2598,6 +3327,7 @@ namespace ReforgedRedux
             return win.Contains(mp) || (settingsOpen && setWin.Contains(mp));
         }
 
+        // Settings window
         void OpenSettingsDraft()
         {
             draftBinds = new KeyBind[binds.Length];
@@ -2649,7 +3379,11 @@ namespace ReforgedRedux
             SavePresets();
             if (shineChanged || vramChanged) ModuleReforged.RebuildAllPainted();
             if (weightChanged) ModuleReforged.UpdateAllHeat();
-            if (limitChanged) { WeatherCache.TrimDiskCache(); cacheBytes = -1; }
+            if (limitChanged)
+            {
+                if (WeatherCache.CacheLimitMB < 0) WeatherCache.ClearDiskCache(); else WeatherCache.TrimDiskCache();
+                cacheBytes = -1;
+            }
             ScreenMessages.PostScreenMessage(Loc.T("#RDX_MsgSettingsSaved", "Settings saved."), 2f, ScreenMessageStyle.UPPER_CENTER);
         }
 
@@ -2691,7 +3425,7 @@ namespace ReforgedRedux
             {
                 draftWeight = GUILayout.Toggle(draftWeight, Loc.T("#RDX_TileWeight", "Heat tiles add weight"));
                 draftHeat = GUILayout.Toggle(draftHeat, Loc.T("#RDX_TileHeat", "Heat tiles add heat tolerance"));
-                Hint(Loc.T("#RDX_HintTileWeight", "Weight: about 8 kg per square metre of tiles.\nHeat tolerance: the part can take 2.5x more heat."));
+                Hint(Loc.T("#RDX_HintTileWeight", "Weight: about 8 kg per square metre of tiles.\nHeat tolerance: up to 2.5x more heat, at most 3300 K."));
             }
             GUILayout.Space(4f);
             Header(Loc.T("#RDX_HdrPerformance", "Performance"));
@@ -2699,6 +3433,10 @@ namespace ReforgedRedux
             Hint(Loc.T("#RDX_HintGradualLoad", "Off: a short pause, then the craft appears fully painted.\nOn: the craft appears right away and the paint fills in."));
             draftLowVram = GUILayout.Toggle(draftLowVram, Loc.T("#RDX_LowVram", "Low VRAM mode"));
             Hint(Loc.T("#RDX_HintLowVram", "Paint uses about 75% less graphics memory and\npaints faster, but looks softer up close."));
+            GUILayout.Space(4f);
+            Header(Loc.T("#RDX_HdrTextures", "Textures"));
+            if (GUILayout.Button(Loc.T("#RDX_OpenTexFolder", "Open texture folder"), GUILayout.Height(22f))) OpenTexFolder();
+            Hint(Loc.T("#RDX_HintTexFolder", "Put your own textures here. They show up after a\ngame restart. The example cfg there explains\nheat shields and shine."));
             GUILayout.Space(4f);
             Header(Loc.T("#RDX_HdrTrouble", "Troubleshooting"));
             if (GUILayout.Button(diagPick ? Loc.T("#RDX_MsgClickPart", "Point at the part to report and press <<1>>.", BindName("pick")) : Loc.T("#RDX_ReportPart", "Report a part"), GUILayout.Height(22f)))
@@ -2755,7 +3493,7 @@ namespace ReforgedRedux
                 int li = Array.IndexOf(CacheLimits, draftCacheLimit);
                 draftCacheLimit = CacheLimits[(li + 1) % CacheLimits.Length];
             }
-            Hint(Loc.T("#RDX_HintCacheLimit", "When the cache gets bigger than this, the oldest\npaint is removed. It is rebuilt when needed."));
+            Hint(Loc.T("#RDX_HintCacheLimit", "Past this size the oldest saved paint is removed.\nOff: nothing is saved, painted crafts load slower."));
             GUILayout.Space(6f);
             if (GUILayout.Button(Loc.T("#RDX_ResetDefaults", "Reset to defaults"), GUILayout.Height(22f)))
             {
@@ -2765,7 +3503,7 @@ namespace ReforgedRedux
                 draftWeight = true;
                 draftHeat = true;
                 draftLowVram = false;
-                draftCacheLimit = 0;
+                draftCacheLimit = WeatherCache.DefaultCacheMB;
                 capturing = -1;
             }
             GUILayout.EndVertical();
@@ -2816,7 +3554,7 @@ namespace ReforgedRedux
         readonly List<List<UndoEntry>> redoStack = new List<List<UndoEntry>>();
         const int UndoCap = 12;
 
-        public const string Version = "1.1.2";
+        public const string Version = "1.1.3";
         static bool versionLogged;
 
         void Start()
@@ -2843,6 +3581,7 @@ namespace ReforgedRedux
             ClearOverlay();
         }
 
+        // Toolbar button and palette
         void AddButton()
         {
             if (button != null || ApplicationLauncher.Instance == null) return;
@@ -2939,17 +3678,28 @@ namespace ReforgedRedux
             if (hotkeys && BindDown("toggleMenu")) { SetMenuShown(!show); return; }
             if (show && hotkeys && BindDown("undo")) { UndoLast(); return; }
             if (show && hotkeys && BindDown("redo")) { RedoLast(); return; }
-            if (show && hotkeys && BindDown("resetBrush")) { brushKind = 6; brushLabel = Loc.T("#RDX_LblResetStock", "Reset to stock"); brIcon = null; return; }
+            if (show && hotkeys && BindDown("resetBrush")) { ArmReset(); return; }
+            if (show && hotkeys && BindDown("erase") && !MouseOverMenus()) { DoErase(Input.mousePosition); return; }
             if (show && hotkeys && BindDown("paint") && brushKind != 0)
             {
                 overlayApplied = true;
-                if (mode == 0 || (regCraft && !regWhole && pickId == null && !meshPick))
+                bool wholeOp = WholeOp();
+                if (mode == 0 || (!wholeOp && regCraft && !regWhole && pickId == null && !meshPick))
                 {
                     ApplyBrush(GetParts(), false);
                 }
                 else
                 {
-                    Part target = (pickId != null && pickPart != null) ? pickPart : Mouse.HoveredPart;
+                    Part target = Mouse.HoveredPart;
+                    if (!wholeOp && pickId != null && pickPart != null)
+                    {
+                        if (target == null) target = pickPart;
+                        else if (target.partInfo != pickPart.partInfo)
+                        {
+                            ScreenMessages.PostScreenMessage(Loc.T("#RDX_MsgPickOther", "This is a different kind of part. Pick a piece on it first."), 3f, ScreenMessageStyle.UPPER_CENTER);
+                            return;
+                        }
+                    }
                     if (target != null)
                     {
                         List<Part> group = new List<Part>();
@@ -2970,11 +3720,12 @@ namespace ReforgedRedux
             }
         }
 
+        // Region and pick preview
         static Material regOverlayMat;
         readonly List<Mesh> ovMeshes = new List<Mesh>();
         readonly List<Transform> ovTrs = new List<Transform>();
         Part ovPart, ovLocked; string ovToken = "~"; float ovStr = -1f;
-        float ovBuiltAt; int ovCount = -1;
+        float ovBuiltAt; int ovCount = -1; Quaternion ovRot = Quaternion.identity;
 
         static Material RegOverlayMat()
         {
@@ -3016,6 +3767,7 @@ namespace ReforgedRedux
                 for (int pi = 0; pi < ps.Count; pi++) if (ps[pi] != null) OverlayPart(ps[pi], PartPlace(ps[pi], token));
                 return;
             }
+            if (IsEditorTok(token)) { ovRot = part.transform.rotation; OverlayPart(part, PartPlace(part, token)); return; }
             OverlayPart(part, token);
         }
 
@@ -3027,14 +3779,16 @@ namespace ReforgedRedux
             if (ModuleReforged.IsPlaneTok(token))
             {
                 float fhw;
-                if (!ModuleReforged.PlaneWorld(part.transform, token, out wdir, out cw, out fadeW, out upDir, out cwHeight, out useHeight, out fhw)) return;
+                if (!ModuleReforged.PlaneWorld(part, token, out wdir, out cw, out fadeW, out upDir, out cwHeight, out useHeight, out fhw)) return;
             }
             else
             {
                 Vector3 ldir; float lcut, lfade, lheight;
                 if (!WeatherCache.RegionAxisDir(token, out ldir, out lcut, out lfade, out lheight)) return;
+                Quaternion tq = WeatherCache.TiltLocal(token, ldir, rs, part, part.transform);
+                ldir = tq * ldir;
                 wdir = part.transform.TransformDirection(ldir).normalized;
-                upDir = part.transform.up;
+                upDir = part.transform.TransformDirection(tq * Vector3.up).normalized;
                 float lo = float.MaxValue, hi = float.MinValue, vlo = float.MaxValue, vhi = float.MinValue;
                 for (int i = 0; i < rs.Length; i++)
                 {
@@ -3125,6 +3879,7 @@ namespace ReforgedRedux
             }
         }
 
+        // Mesh Picker
         void DoMeshPick(Vector3 mousePos)
         {
             Part part = Mouse.HoveredPart;
@@ -3132,6 +3887,7 @@ namespace ReforgedRedux
             Camera cam = Camera.main;
             if (cam == null) return;
             Ray ray = cam.ScreenPointToRay(mousePos);
+            ModuleReforged pmod = part.Modules.GetModule<ModuleReforged>();
             Transform mroot = part.transform.Find("model");
             Renderer[] rs = (mroot != null ? mroot : part.transform).GetComponentsInChildren<Renderer>(true);
             float bestT = float.MaxValue; Renderer bestR = null; int bestSub = -1;
@@ -3140,7 +3896,7 @@ namespace ReforgedRedux
                 Renderer r = rs[i];
                 if (r == null || ModuleReforged.SkipRenderer(r) || !r.enabled || !r.gameObject.activeInHierarchy) continue;
                 Part owner = r.GetComponentInParent<Part>(); if (owner != null && owner != part) continue;
-                Mesh mfm = ModuleReforged.MeshOf(r);
+                Mesh mfm = (pmod != null) ? pmod.PickMesh(r) : ModuleReforged.MeshOf(r);
                 if (mfm == null || !mfm.isReadable) continue;
                 Mesh msh = mfm; Vector3[] vs = msh.vertices; Transform t = r.transform;
                 for (int sub = 0; sub < msh.subMeshCount; sub++)
@@ -3156,13 +3912,78 @@ namespace ReforgedRedux
             }
             if (bestR != null)
             {
-                pickId = ModuleReforged.RelPath(bestR.transform, part.transform) + "#" + bestSub;
+                pickId = ModuleReforged.PieceKey(part, bestR) + "#" + bestSub;
                 pickPart = part; ovLocked = part;
                 ReArm();
                 ScreenMessages.PostScreenMessage(Loc.T("#RDX_MsgPickedPiece", "Picked piece: <<1>>", bestR.name), 3f, ScreenMessageStyle.UPPER_CENTER);
             }
             else ScreenMessages.PostScreenMessage(Loc.T("#RDX_MsgNoMesh", "No mesh under the cursor - this part may not be splittable."), 4f, ScreenMessageStyle.UPPER_CENTER);
         }
+        // Eraser
+        void DoErase(Vector3 mousePos)
+        {
+            Part part = Mouse.HoveredPart;
+            Camera cam = Camera.main;
+            if (part == null || cam == null) { ScreenMessages.PostScreenMessage(Loc.T("#RDX_MsgPointPart", "Point at a part first, then press <<1>>.", BindName("erase")), 3f, ScreenMessageStyle.UPPER_CENTER); return; }
+            ModuleReforged mod = part.Modules.GetModule<ModuleReforged>();
+            if (mod == null || mod.Excluded) return;
+            Ray ray = cam.ScreenPointToRay(mousePos);
+            Transform mroot = part.transform.Find("model");
+            Renderer[] rs = (mroot != null ? mroot : part.transform).GetComponentsInChildren<Renderer>(true);
+            float bestT = float.MaxValue; Renderer bestR = null; int bestSub = -1;
+            for (int i = 0; i < rs.Length; i++)
+            {
+                Renderer r = rs[i];
+                if (r == null || ModuleReforged.SkipRenderer(r) || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                Part owner = r.GetComponentInParent<Part>(); if (owner != null && owner != part) continue;
+                Mesh msh = mod.ShownMesh(r);
+                if (msh == null || !msh.isReadable) continue;
+                Vector3[] vs = msh.vertices; Transform t = r.transform;
+                for (int sub = 0; sub < msh.subMeshCount; sub++)
+                {
+                    int[] tr = msh.GetTriangles(sub);
+                    for (int k = 0; k + 2 < tr.Length; k += 3)
+                    {
+                        float tt;
+                        if (RayTri(ray, t.TransformPoint(vs[tr[k]]), t.TransformPoint(vs[tr[k + 1]]), t.TransformPoint(vs[tr[k + 2]]), out tt) && tt < bestT)
+                        { bestT = tt; bestR = r; bestSub = sub; }
+                    }
+                }
+            }
+            string zone = (bestR != null) ? mod.ZoneAt(bestR, bestSub, ray.GetPoint(bestT)) : null;
+            if (zone == null) { ScreenMessages.PostScreenMessage(Loc.T("#RDX_MsgNothingToErase", "No paint under the cursor."), 3f, ScreenMessageStyle.UPPER_CENTER); return; }
+            int idx = mod.ZoneRegions().IndexOf(zone);
+            List<Part> parts = new List<Part>();
+            parts.Add(part);
+            if (paintSym && part.symmetryCounterparts != null)
+                for (int k = 0; k < part.symmetryCounterparts.Count; k++)
+                    if (part.symmetryCounterparts[k] != null && !parts.Contains(part.symmetryCounterparts[k])) parts.Add(part.symmetryCounterparts[k]);
+            Snapshot(parts);
+            int n = 0;
+            for (int i = 0; i < parts.Count; i++)
+            {
+                ModuleReforged m = parts[i].Modules.GetModule<ModuleReforged>();
+                if (m == null || m.Excluded) continue;
+                string z = zone;
+                if (i > 0)
+                {
+                    List<string> zr = m.ZoneRegions();
+                    if (!zr.Contains(z)) z = (idx >= 0 && idx < zr.Count && ZoneKind(zr[idx]) == ZoneKind(zone)) ? zr[idx] : null;
+                }
+                if (z != null && m.EraseZone(z)) n++;
+            }
+            ScreenMessages.PostScreenMessage(Loc.T("#RDX_MsgErased", "Erased paint -> <<1>> parts", n), 3f, ScreenMessageStyle.UPPER_CENTER);
+        }
+
+        static string ZoneKind(string region)
+        {
+            string r = region ?? "";
+            if (r.StartsWith("pl|") || r.StartsWith("pn|")) return "pl";
+            if (r.StartsWith("pick|")) return "pick";
+            if (r.Length > 0 && r[0] == 'g') return "g";
+            return r;
+        }
+
         static bool RayTri(Ray ray, Vector3 a, Vector3 b, Vector3 c, out float t)
         {
             t = 0f;
@@ -3219,6 +4040,7 @@ namespace ReforgedRedux
 
         void BuildPickPreview(Part part, string pickTarget)
         {
+            ModuleReforged pmod = part.Modules.GetModule<ModuleReforged>();
             Transform mroot = part.transform.Find("model");
             Renderer[] rs = (mroot != null ? mroot : part.transform).GetComponentsInChildren<Renderer>(true);
             int idx = 0;
@@ -3227,13 +4049,14 @@ namespace ReforgedRedux
                 Renderer r = rs[i];
                 if (r == null || ModuleReforged.SkipRenderer(r) || !r.enabled || !r.gameObject.activeInHierarchy) continue;
                 Part owner = r.GetComponentInParent<Part>(); if (owner != null && owner != part) continue;
-                Mesh mfm = ModuleReforged.MeshOf(r);
+                Mesh mfm = (pmod != null) ? pmod.PickMesh(r) : ModuleReforged.MeshOf(r);
                 if (mfm == null || !mfm.isReadable) continue;
                 Mesh msh = mfm;
+                string key = ModuleReforged.PieceKey(part, r);
                 for (int sub = 0; sub < msh.subMeshCount; sub++, idx++)
                 {
                     if (pickTarget == null) { AddPieceFill(r, msh, sub, PieceColor(idx)); continue; }
-                    bool mtc = ModuleReforged.RelPath(r.transform, part.transform) + "#" + sub == pickTarget;
+                    bool mtc = key + "#" + sub == pickTarget;
                     bool show = (regShineSpot == 2) || (regShineSpot == 1 ? !mtc : mtc);
                     if (!show) continue;
                     if (overlayApplied) AddPieceOutline(r, msh, sub);
@@ -3245,7 +4068,7 @@ namespace ReforgedRedux
         void DrawRegionOverlay()
         {
             Part pv; string tok;
-            if (pickId != null && pickPart != null) { pv = pickPart; tok = "pick|" + pickId; }
+            if (pickId != null && pickPart != null) { pv = PickShown(); tok = "pick|" + pickId; }
             else if (meshPick) { pv = (ovLocked != null) ? ovLocked : lastHovered; tok = "pickscan"; }
             else { pv = (ovLocked != null) ? ovLocked : lastHovered; tok = CurRegion(); }
             bool craftOv = IsCraftTok(tok) && pickId == null && !meshPick;
@@ -3255,6 +4078,7 @@ namespace ReforgedRedux
             if (pv != ovPart || tok != ovToken) overlayApplied = false;
             bool stale = pv != ovPart || tok != ovToken || regStrength != ovStr || overlayApplied != ovApplied;
             if (craftOv && !stale && CraftPartCount() != ovCount) stale = true;
+            if (!stale && IsEditorTok(tok) && Quaternion.Angle(pv.transform.rotation, ovRot) > 0.5f) stale = true;
             if (stale && craftOv && ovPart != null && Time.realtimeSinceStartup - ovBuiltAt < 0.25f) stale = false;
             if (stale)
             {
@@ -3267,6 +4091,7 @@ namespace ReforgedRedux
                     Graphics.DrawMesh(ovMeshes[i], ovTrs[i].localToWorldMatrix, m, ovTrs[i].gameObject.layer);
         }
 
+        // Painting
         List<Part> GetParts()
         {
             if (HighLogic.LoadedSceneIsEditor && EditorLogic.fetch != null && EditorLogic.fetch.ship != null)
@@ -3279,6 +4104,7 @@ namespace ReforgedRedux
         void ApplyBrush(List<Part> parts, bool spot)
         {
             if (parts.Count > 0) lastPaintedPart = parts[0];
+            symSource.Clear();
             if (spot && paintSym)
             {
                 List<Part> extra = new List<Part>();
@@ -3289,7 +4115,7 @@ namespace ReforgedRedux
                     for (int k = 0; k < pt.symmetryCounterparts.Count; k++)
                     {
                         Part sc = pt.symmetryCounterparts[k];
-                        if (sc != null && !parts.Contains(sc) && !extra.Contains(sc)) extra.Add(sc);
+                        if (sc != null && !parts.Contains(sc) && !extra.Contains(sc)) { extra.Add(sc); symSource[sc] = pt; }
                     }
                 }
                 parts.AddRange(extra);
@@ -3300,7 +4126,8 @@ namespace ReforgedRedux
                 || (brushKind == 5 && ((brCombo != null && brCombo.hasColor) || StackHasColorTok(brComboStack)));
             bool brushTextures = (brushKind == 3 && !IsColorTok(brTex))
                 || (brushKind == 5 && ((brCombo != null && !string.IsNullOrEmpty(brCombo.recipe)) || StackHasTexLayer(brComboStack)));
-            string craftTok = (!regWhole && pickId == null) ? CurRegion() : null;
+            bool wholeOp = WholeOp();
+            string craftTok = (!wholeOp && !regWhole && pickId == null) ? CurRegion() : null;
             bool craftCut = IsCraftTok(craftTok) && CraftCut(craftTok);
             int n = 0;
             for (int i = 0; i < parts.Count; i++)
@@ -3308,7 +4135,7 @@ namespace ReforgedRedux
                 ModuleReforged mod = parts[i].Modules.GetModule<ModuleReforged>();
                 if (mod == null || mod.Excluded) continue;
                 if (craftCut && !PartInCraftCut(parts[i])) continue;
-                if (pickId != null && pickPart != null && parts[i].partInfo != pickPart.partInfo) continue;
+                if (!wholeOp && pickId != null && pickPart != null && parts[i].partInfo != pickPart.partInfo) continue;
                 mod.rdxKeepShiny = uiKeepShiny;
                 if (brushColors) mod.rdxPaintDetail = WeatherCache.PaintDetail;
                 if (brushTextures) mod.rdxTexDetail = WeatherCache.TexSkipDetail;
@@ -3328,7 +4155,7 @@ namespace ReforgedRedux
                 }
                 if (brushKind != 4 && brushKind != 6 && brushKind != 8)
                     mod.SetRegion(wholeFilter ? (regShineSpot == 1 ? "base" : "whole") : PartPlace(parts[i], CurRegion()));
-                mod.rdxShineSpot = (pickId != null && !brForceNew) ? regShineSpot : 0;
+                if (!wholeOp) mod.rdxShineSpot = (pickId != null && !brForceNew) ? regShineSpot : 0;
                 switch (brushKind)
                 {
                     case 1:
@@ -3358,7 +4185,7 @@ namespace ReforgedRedux
                         }
                         else
                         {
-                            mod.AppendStack(IsCraftTok(CurRegion()) ? ModuleReforged.PlaceStack(brComboStack, PartPlace(parts[i], CurRegion())) : brComboStack);
+                            mod.AppendStack(NeedsPlace(CurRegion()) ? ModuleReforged.PlaceStack(brComboStack, PartPlace(parts[i], CurRegion())) : brComboStack);
                             if (brCombo != null)
                             {
                                 if (brCombo.hasFinish && brCombo.hasColor)
@@ -3383,10 +4210,12 @@ namespace ReforgedRedux
                         break;
                 }
             }
+            symSource.Clear();
             ScreenMessages.PostScreenMessage(spot ? Loc.T("#RDX_MsgSpotApplied", "Spot: '<<1>>' -> <<2>> parts", brushLabel, n) : Loc.T("#RDX_MsgVesselApplied", "Vessel: '<<1>>' -> <<2>> parts", brushLabel, n),
                 3f, ScreenMessageStyle.UPPER_CENTER);
         }
 
+        // Choosing a brush
         void Arm(int kind, string label)
         {
             brushKind = kind; brushLabel = label; brForceNew = false;
@@ -3394,6 +4223,35 @@ namespace ReforgedRedux
 
         System.Action lastArm;
         void ReArm() { if (lastArm != null) lastArm(); }
+        bool WholeOp() { return brushKind == 4 || brushKind == 6 || brushKind == 8; }
+
+        void ArmReset()
+        {
+            lastArm = ArmReset;
+            brIcon = null; brIconTint = Color.white;
+            Arm(6, Loc.T("#RDX_LblResetStock", "Reset to stock"));
+        }
+
+        void ArmOriginal()
+        {
+            lastArm = ArmOriginal;
+            brIcon = null; brIconTint = Color.white;
+            Arm(7, Loc.T("#RDX_LblOriginalColour", "Original colour"));
+        }
+
+        void ArmRemoveMetal()
+        {
+            lastArm = ArmRemoveMetal;
+            brIcon = null; brIconTint = Color.white;
+            Arm(8, Loc.T("#RDX_RemoveMetal", "Remove metal"));
+        }
+
+        Part PickShown()
+        {
+            Part h = lastHovered;
+            if (h != null && pickPart != null && h != pickPart && h.partInfo == pickPart.partInfo) return h;
+            return pickPart;
+        }
 
         void ArmFinish(string label, float metal, float smooth)
         {
@@ -3487,6 +4345,8 @@ namespace ReforgedRedux
         static bool DefaultShine(string name, out float metal, out float smooth)
         {
             metal = 0f; smooth = 0f;
+            int fi;
+            if (name != null && texShine.TryGetValue(name, out fi)) { metal = FinVals[fi][0]; smooth = FinVals[fi][1]; return true; }
             switch (name)
             {
                 case "carbon": metal = 0.75f; smooth = 0.82f; return true;
@@ -3538,10 +4398,74 @@ namespace ReforgedRedux
             int c = Mathf.Clamp(Mathf.RoundToInt(regCut * 100f), 0, 100);
             int f = Mathf.Clamp(Mathf.RoundToInt(regFade * 100f), 0, 100);
             int h = Mathf.Clamp(Mathf.RoundToInt(regHeight * 100f), 0, 100);
-            return (regCraft ? "c" : "g") + regAxis + "_" + c.ToString("00") + "_" + f.ToString("00") + "_" + h.ToString("00");
+            int rt = Mathf.Clamp(Mathf.RoundToInt(regRot), -90, 90);
+            int rt2 = Mathf.Clamp(Mathf.RoundToInt(regRot2), -90, 90);
+            return (regCraft ? "c" : "e") + regAxis + "_" + c.ToString("00") + "_" + f.ToString("00") + "_" + h.ToString("00")
+                + (rt != 0 || rt2 != 0 ? "_" + rt : "") + (rt2 != 0 ? "_" + rt2 : "");
         }
 
+        // Editor sides and whole craft regions
         static bool IsCraftTok(string t) { return t != null && t.Length > 1 && t[0] == 'c' && char.IsDigit(t[1]); }
+        static bool IsEditorTok(string t) { return t != null && t.Length > 1 && t[0] == 'e' && char.IsDigit(t[1]); }
+        static bool NeedsPlace(string t) { return IsCraftTok(t) || IsEditorTok(t); }
+
+        string EditorPlace(Part p, string tok)
+        {
+            Vector3 ldir, wdir, up; float lcut, lfade, lheight;
+            string gtok = "g" + tok.Substring(1);
+            if (!WeatherCache.RegionAxisDir(gtok, out ldir, out lcut, out lfade, out lheight)) return "whole";
+            Vector3 lup = Vector3.up, fx, fy, fz;
+            if (WeatherCache.HasTilt(gtok) && CraftAxes(out fx, out fy, out fz))
+            {
+                Quaternion tq = WeatherCache.TiltQuat(ldir, WeatherCache.RegionTilt(gtok), WeatherCache.RegionTilt2(gtok), WeatherCache.AxesSize(WeatherCache.PartRenderers(p), p, fx, fy, fz));
+                ldir = tq * ldir; lup = tq * Vector3.up;
+            }
+            if (!CraftFrame(ldir, lup, out wdir, out up)) return gtok;
+            Part src;
+            if (symSource.TryGetValue(p, out src) && src != null) SymMap(src, p, ref wdir, ref up);
+            ModuleReforged m = p.Modules.GetModule<ModuleReforged>();
+            string pl = (m != null) ? m.AxisPlaneToken(wdir, up, lcut, lfade, lheight) : null;
+            return pl ?? "whole";
+        }
+
+        readonly Dictionary<Part, Part> symSource = new Dictionary<Part, Part>();
+
+        static void SymMap(Part src, Part dst, ref Vector3 wdir, ref Vector3 up)
+        {
+            if (dst.symMethod == SymmetryMethod.Mirror)
+            {
+                Vector3 n = dst.transform.position - src.transform.position;
+                if (n.sqrMagnitude < 1e-8f) return;
+                n.Normalize();
+                wdir = wdir - 2f * Vector3.Dot(wdir, n) * n;
+                up = up - 2f * Vector3.Dot(up, n) * n;
+            }
+            else
+            {
+                Quaternion q = dst.transform.rotation * Quaternion.Inverse(src.transform.rotation);
+                wdir = q * wdir; up = q * up;
+            }
+        }
+
+        bool CraftFrame(Vector3 ldir, Vector3 lup, out Vector3 wdir, out Vector3 up)
+        {
+            wdir = ldir.normalized; up = lup.normalized;
+            if (HighLogic.LoadedSceneIsEditor) return true;
+            Part root = CraftAnchor();
+            if (root == null) return false;
+            wdir = root.transform.TransformDirection(ldir).normalized; up = root.transform.TransformDirection(lup).normalized;
+            return true;
+        }
+
+        bool CraftAxes(out Vector3 ax, out Vector3 ay, out Vector3 az)
+        {
+            ax = Vector3.right; ay = Vector3.up; az = Vector3.forward;
+            if (HighLogic.LoadedSceneIsEditor) return true;
+            Part root = CraftAnchor();
+            if (root == null) return false;
+            ax = root.transform.right; ay = root.transform.up; az = root.transform.forward;
+            return true;
+        }
 
         Part CraftAnchor()
         {
@@ -3588,13 +4512,16 @@ namespace ReforgedRedux
             if (!WeatherCache.RegionAxisDir("g" + tok.Substring(1), out ldir, out lcut, out lfade, out lheight)) return false;
             List<Part> ps = GetParts();
             if (ps.Count == 0) return false;
-            if (HighLogic.LoadedSceneIsEditor) { ccW = ldir.normalized; ccU = Vector3.up; }
-            else
+            string gtok = "g" + tok.Substring(1);
+            Vector3 fx, fy, fz, lup = Vector3.up;
+            if (WeatherCache.HasTilt(gtok) && CraftAxes(out fx, out fy, out fz))
             {
-                Part root = CraftAnchor();
-                if (root == null) return false;
-                ccW = root.transform.TransformDirection(ldir).normalized; ccU = root.transform.up;
+                List<Renderer> all = new List<Renderer>();
+                for (int i = 0; i < ps.Count; i++) if (ps[i] != null) all.AddRange(WeatherCache.PartRenderers(ps[i]));
+                Quaternion tq = WeatherCache.TiltQuat(ldir, WeatherCache.RegionTilt(gtok), WeatherCache.RegionTilt2(gtok), WeatherCache.AxesSize(all, null, fx, fy, fz));
+                ldir = tq * ldir; lup = tq * Vector3.up;
             }
+            if (!CraftFrame(ldir, lup, out ccW, out ccU)) return false;
             float lo = float.MaxValue, hi = float.MinValue, vlo = float.MaxValue, vhi = float.MinValue;
             for (int i = 0; i < ps.Count; i++) if (ps[i] != null) CraftExtentPart(ps[i], ref lo, ref hi, ref vlo, ref vhi);
             if (hi - lo < 1e-4f) return false;
@@ -3631,11 +4558,14 @@ namespace ReforgedRedux
 
         string PartPlace(Part p, string tok)
         {
-            if (p == null || !IsCraftTok(tok)) return tok;
+            if (p == null) return tok;
+            if (IsEditorTok(tok)) return EditorPlace(p, tok);
+            if (!IsCraftTok(tok)) return tok;
             if (!CraftCut(tok)) return "whole";
             return ModuleReforged.PlaneToken(p.transform, ccW, ccCw, ccFw, ccUseH, ccU, ccH, ccFh);
         }
 
+        // Region menu
         bool DrawRegion()
         {
             bool ch = false;
@@ -3647,7 +4577,7 @@ namespace ReforgedRedux
                 pickId = null; pickPart = null; meshPick = false;
                 regShineSpot = (nmode == 0) ? 2 : 0;
                 regWhole = (nmode != 1);
-                if (nmode == 1) { regCut = 0.4f; regHeight = 1f; regFade = 0f; regCutBuf = null; regHeightBuf = null; regFadeBuf = null; if (mode == 0) mode = 1; }
+                if (nmode == 1) { regCut = 0.4f; regHeight = 1f; regFade = 0f; regRot = 0f; regRot2 = 0f; regCutBuf = null; regHeightBuf = null; regFadeBuf = null; regRotBuf = null; regRot2Buf = null; if (mode == 0) mode = 1; }
                 else if (nmode == 2) meshPick = true;
                 ch = true;
             }
@@ -3657,6 +4587,7 @@ namespace ReforgedRedux
                 int nc0 = GUILayout.Toolbar(regCraft ? 1 : 0, new string[] { Loc.T("#RDX_RegEachPart", "Each part"), Loc.T("#RDX_RegWholeCraft", "Whole craft") });
                 if ((nc0 == 1) != regCraft) { regCraft = nc0 == 1; ch = true; }
                 if (regCraft) Hint(Loc.T("#RDX_HintRegCraft", "One slice across the whole craft, like the top half\nof a rocket or one side of a plane."));
+                else Hint(Loc.T("#RDX_HintRegEach", "Slices each part on its own. Sides are as you see\nthem in the editor, so Btm is always the craft's bottom."));
                 int ns = GUILayout.Toolbar(regAxis, new string[] { Loc.T("#RDX_AxTop", "Top"), Loc.T("#RDX_AxBtm", "Btm"), Loc.T("#RDX_AxFront", "Front"), Loc.T("#RDX_AxBack", "Back"), Loc.T("#RDX_AxLeft", "Left"), Loc.T("#RDX_AxRight", "Right") });
                 if (ns != regAxis) { regAxis = ns; ch = true; }
                 float nc = SliderNum(Loc.T("#RDX_Cutoff", "Cutoff"), regCut, 0f, 1f, ref regCutBuf);
@@ -3665,6 +4596,11 @@ namespace ReforgedRedux
                 if (nh != regHeight) { regHeight = nh; ch = true; }
                 float nf = SliderNum(Loc.T("#RDX_Fade", "Fade"), regFade, 0f, 1f, ref regFadeBuf);
                 if (nf != regFade) { regFade = nf; ch = true; }
+                float nr = RotSlider(Loc.T("#RDX_Turn", "Turn"), regRot, ref regRotBuf);
+                if (nr != regRot) { regRot = nr; ch = true; }
+                float nr2 = RotSlider(Loc.T("#RDX_Tilt", "Tilt"), regRot2, ref regRot2Buf);
+                if (nr2 != regRot2) { regRot2 = nr2; ch = true; }
+                Hint(Loc.T("#RDX_HintRotation", "Turn spins the region's edge across the surface,\nTilt tips it the other way. Hold Shift for 1° steps."));
             }
             else if (nmode == 2)
             {
@@ -3742,6 +4678,7 @@ namespace ReforgedRedux
             return string.Join(";", es);
         }
 
+        // Undo and redo
         List<UndoEntry> Capture(List<Part> parts)
         {
             List<UndoEntry> set = new List<UndoEntry>(parts.Count);
@@ -3840,6 +4777,7 @@ namespace ReforgedRedux
             }
         }
 
+        // Main window
         void OnGUI()
         {
             if (!show) { capturing = -1; SyncCaptureLock(); if (inputLocked) { InputLockManager.RemoveControlLock(LockId); inputLocked = false; } return; }
@@ -3927,6 +4865,26 @@ namespace ReforgedRedux
             GUI.color = c;
             GUI.DrawTexture(r, Texture2D.whiteTexture, ScaleMode.StretchToFill);
             GUI.color = old;
+        }
+
+        float RotSlider(string label, float val, ref string buf)
+        {
+            if (buf == null) buf = Mathf.RoundToInt(val).ToString();
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(label, builderLabel, GUILayout.Width(76f));
+            float sv = GUILayout.HorizontalSlider(val, -90f, 90f, GUILayout.Width(118f), GUILayout.Height(20f));
+            if (sv != val)
+            {
+                float step = (Event.current.shift || Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) ? 1f : 5f;
+                sv = Mathf.Clamp(Mathf.Round(sv / step) * step, -90f, 90f);
+                buf = Mathf.RoundToInt(sv).ToString();
+            }
+            buf = GUILayout.TextField(buf, GUILayout.Width(48f));
+            bool reset = GUILayout.Button(Loc.T("#RDX_ResetShort", "Reset"), tinyBtn, GUILayout.Width(52f), GUILayout.Height(20f));
+            GUILayout.EndHorizontal();
+            if (reset) { buf = "0"; return 0f; }
+            int tv;
+            return int.TryParse(buf, out tv) ? Mathf.Clamp(tv, -90, 90) : sv;
         }
 
         float SliderNum(string label, float val, float min, float max, ref string buf)
@@ -4077,11 +5035,7 @@ namespace ReforgedRedux
                     if (mod != null) mod.ClearColourAndTints();
                 }
             }
-            else
-            {
-                brIcon = null; brIconTint = Color.white;
-                Arm(7, Loc.T("#RDX_LblOriginalColour", "Original colour"));
-            }
+            else ArmOriginal();
         }
 
         void RemoveMetalNow()
@@ -4096,11 +5050,7 @@ namespace ReforgedRedux
                     if (mod != null) mod.RemoveMetal();
                 }
             }
-            else
-            {
-                brIcon = null; brIconTint = Color.white;
-                Arm(8, Loc.T("#RDX_RemoveMetal", "Remove metal"));
-            }
+            else ArmRemoveMetal();
         }
 
         void DrawResetRow()
@@ -4121,8 +5071,7 @@ namespace ReforgedRedux
                 }
                 ScreenMessages.PostScreenMessage(Loc.T("#RDX_MsgResetN", "Reset <<1>> parts to stock", n), 3f, ScreenMessageStyle.UPPER_CENTER);
             }
-            if (GUILayout.Button(Loc.T("#RDX_ResetBrush", "Reset brush to stock"), GUILayout.Height(22f)))
-            { brushKind = 6; brushLabel = Loc.T("#RDX_LblResetStock", "Reset to stock"); }
+            if (GUILayout.Button(Loc.T("#RDX_ResetBrush", "Reset brush to stock"), GUILayout.Height(22f))) ArmReset();
         }
 
         static readonly Dictionary<int, Texture2D> shineIcons = new Dictionary<int, Texture2D>();
@@ -4297,6 +5246,7 @@ namespace ReforgedRedux
             GUI.DrawTexture(r, HeatIcon(i, linear), ScaleMode.StretchToFill, true);
         }
 
+        // Finish tab
         void DrawFinishTab()
         {
             Header(Loc.T("#RDX_HdrFinishes", "Finishes"));
@@ -4381,6 +5331,7 @@ namespace ReforgedRedux
             Hint(Loc.T("#RDX_HintKeepShiny", "Shiny spots (windows/chrome) stay unpainted;\ncolour & dirt fill around them."));
         }
 
+        // Colour tab
         void DrawColourTab()
         {
             if (DrawRegion()) ReArm();
@@ -4667,6 +5618,7 @@ namespace ReforgedRedux
             catch (Exception e) { Debug.LogWarning("[ReforgedRedux] eyedropper failed: " + e.Message); }
         }
 
+        // Metals tab
         void DrawMetalsTab()
         {
             Header(Loc.T("#RDX_HdrMetals", "Metals"));
@@ -4717,6 +5669,7 @@ namespace ReforgedRedux
             }
         }
 
+        // Dirt tab
         void DrawDirtTab()
         {
             EnsureCustomScan();
@@ -4756,11 +5709,15 @@ namespace ReforgedRedux
             float dirtH = (dirtContentH > 0f) ? Mathf.Min(dirtContentH + 4f, dirtAvail) : dirtAvail;
             dirtScroll = GUILayout.BeginScrollView(dirtScroll, false, false, GUIStyle.none, GUI.skin.verticalScrollbar, GUILayout.Height(dirtH));
             string dq = dirtSearch.ToLowerInvariant();
-            int dirtDrawn = 0;
+            float dAvail = gridW - 72f;
+            int dCols = Mathf.Max(1, Mathf.FloorToInt(dAvail / 200f));
+            float dCw = dAvail / dCols;
+            int dirtDrawn = 0, inRow = 0;
             for (int i = 0; i < WeatherLabels.Count; i++)
             {
                 if (dq.Length > 0 && WeatherLabels[i].ToLowerInvariant().IndexOf(dq) < 0 && Loc.N(WeatherLabels[i]).ToLowerInvariant().IndexOf(dq) < 0) continue;
-                GUILayout.BeginHorizontal();
+                if (inRow == 0) GUILayout.BeginHorizontal();
+                GUILayout.BeginHorizontal(GUILayout.Width(dCw));
                 bool wasPin = pinned.Contains(WeatherFiles[i]);
                 bool nowPin = GUILayout.Toggle(wasPin, "", GUILayout.Width(20f));
                 if (nowPin != wasPin)
@@ -4771,7 +5728,9 @@ namespace ReforgedRedux
                 if (GUILayout.Button(Loc.N(WeatherLabels[i]), GUILayout.Height(26f))) ArmWeather(i);
                 GUILayout.EndHorizontal();
                 dirtDrawn++;
+                if (++inRow == dCols) { GUILayout.EndHorizontal(); inRow = 0; }
             }
+            if (inRow > 0) { GUILayout.FlexibleSpace(); GUILayout.EndHorizontal(); }
             if (Event.current.type == EventType.Repaint) dirtContentH = (dirtDrawn > 0) ? GUILayoutUtility.GetLastRect().yMax : 24f;
             GUILayout.EndScrollView();
             Hint(Loc.T("#RDX_HintStack", "Effects stack. Colourless textures take any\ntint below or a colour from the Colour tab."));
@@ -4802,6 +5761,7 @@ namespace ReforgedRedux
             Hint(Loc.T("#RDX_HintDetailTex", "On: panel lines and edges stay visible through\nweathering. Off: textures cover everything."));
         }
 
+        // Combo tab
         void DrawComboTab()
         {
             Header(Loc.T("#RDX_HdrSavedCombos", "Saved combos"));
@@ -4860,6 +5820,7 @@ namespace ReforgedRedux
             ScreenMessages.PostScreenMessage(Loc.T("#RDX_MsgSavedCombo", "Saved combo: <<1>>", c.name), 3f, ScreenMessageStyle.UPPER_CENTER);
         }
 
+        // Saved settings and presets
         static string PresetsPath()
         {
             return KSPUtil.ApplicationRootPath + "GameData/ReforgedRedux/PluginData/Presets.cfg";
@@ -5025,6 +5986,199 @@ namespace ReforgedRedux
         }
     }
 
+    // How much of each surface faces outward (for heat tile weight)
+    internal static class TileRays
+    {
+        internal const int MaxTris = 150000;
+
+        internal static float[] Exposure(float[] v, int[] tri)
+        {
+            int T = tri.Length / 3;
+            if (T == 0 || T > MaxTris) return null;
+            float minx = float.MaxValue, miny = float.MaxValue, minz = float.MaxValue;
+            float maxx = float.MinValue, maxy = float.MinValue, maxz = float.MinValue;
+            for (int i = 0; i < tri.Length; i++)
+            {
+                int p = tri[i] * 3;
+                float x = v[p], y = v[p + 1], z = v[p + 2];
+                if (x < minx) minx = x; if (x > maxx) maxx = x;
+                if (y < miny) miny = y; if (y > maxy) maxy = y;
+                if (z < minz) minz = z; if (z > maxz) maxz = z;
+            }
+            float diag = (float)Math.Sqrt((maxx - minx) * (maxx - minx) + (maxy - miny) * (maxy - miny) + (maxz - minz) * (maxz - minz));
+            float[] res = new float[T];
+            if (!(diag > 1e-6f)) { for (int i = 0; i < T; i++) res[i] = 1f; return res; }
+            float pad = diag * 1e-3f;
+            minx -= pad; miny -= pad; minz -= pad; maxx += pad; maxy += pad; maxz += pad;
+            float dx = maxx - minx, dy = maxy - miny, dz = maxz - minz;
+
+            double cells = Math.Min(Math.Max(2.0 * T, 8.0), 262144.0);
+            double minSide = diag * 0.02;
+            double vol = Math.Max(dx, minSide) * Math.Max(dy, minSide) * Math.Max(dz, minSide);
+            double cs = Math.Pow(vol / cells, 1.0 / 3.0);
+            int nx = Math.Max(1, Math.Min(64, (int)Math.Ceiling(dx / cs)));
+            int ny = Math.Max(1, Math.Min(64, (int)Math.Ceiling(dy / cs)));
+            int nz = Math.Max(1, Math.Min(64, (int)Math.Ceiling(dz / cs)));
+            float sx = dx / nx, sy = dy / ny, sz = dz / nz;
+
+            float[] td = new float[T * 9];
+            bool[] bad = new bool[T];
+            int[] lo = new int[T * 3], hi = new int[T * 3];
+            int[] cnt = new int[nx * ny * nz + 1];
+            for (int t = 0; t < T; t++)
+            {
+                int a = tri[3 * t] * 3, b = tri[3 * t + 1] * 3, c = tri[3 * t + 2] * 3;
+                float ax = v[a], ay = v[a + 1], az = v[a + 2];
+                td[9 * t] = ax; td[9 * t + 1] = ay; td[9 * t + 2] = az;
+                td[9 * t + 3] = v[b] - ax; td[9 * t + 4] = v[b + 1] - ay; td[9 * t + 5] = v[b + 2] - az;
+                td[9 * t + 6] = v[c] - ax; td[9 * t + 7] = v[c + 1] - ay; td[9 * t + 8] = v[c + 2] - az;
+                float tminx = Math.Min(ax, Math.Min(v[b], v[c])), tmaxx = Math.Max(ax, Math.Max(v[b], v[c]));
+                float tminy = Math.Min(ay, Math.Min(v[b + 1], v[c + 1])), tmaxy = Math.Max(ay, Math.Max(v[b + 1], v[c + 1]));
+                float tminz = Math.Min(az, Math.Min(v[b + 2], v[c + 2])), tmaxz = Math.Max(az, Math.Max(v[b + 2], v[c + 2]));
+                lo[3 * t] = Cell(tminx - pad, minx, sx, nx); hi[3 * t] = Cell(tmaxx + pad, minx, sx, nx);
+                lo[3 * t + 1] = Cell(tminy - pad, miny, sy, ny); hi[3 * t + 1] = Cell(tmaxy + pad, miny, sy, ny);
+                lo[3 * t + 2] = Cell(tminz - pad, minz, sz, nz); hi[3 * t + 2] = Cell(tmaxz + pad, minz, sz, nz);
+                for (int iz = lo[3 * t + 2]; iz <= hi[3 * t + 2]; iz++)
+                    for (int iy = lo[3 * t + 1]; iy <= hi[3 * t + 1]; iy++)
+                        for (int ix = lo[3 * t]; ix <= hi[3 * t]; ix++) cnt[ix + nx * (iy + ny * iz) + 1]++;
+            }
+            for (int i = 1; i < cnt.Length; i++) cnt[i] += cnt[i - 1];
+            int[] cellTris = new int[cnt[cnt.Length - 1]];
+            int[] fill = new int[nx * ny * nz];
+            for (int t = 0; t < T; t++)
+                for (int iz = lo[3 * t + 2]; iz <= hi[3 * t + 2]; iz++)
+                    for (int iy = lo[3 * t + 1]; iy <= hi[3 * t + 1]; iy++)
+                        for (int ix = lo[3 * t]; ix <= hi[3 * t]; ix++)
+                        {
+                            int ci = ix + nx * (iy + ny * iz);
+                            cellTris[cnt[ci] + fill[ci]++] = t;
+                        }
+
+            Grid g = new Grid();
+            g.td = td; g.start = cnt; g.cellTris = cellTris; g.stamp = new int[T];
+            g.nx = nx; g.ny = ny; g.nz = nz; g.minx = minx; g.miny = miny; g.minz = minz;
+            g.maxx = maxx; g.maxy = maxy; g.maxz = maxz; g.sx = sx; g.sy = sy; g.sz = sz;
+            g.eps = diag * 1e-4f;
+
+            float[] rays = new float[13 * 4];
+            float wsum = 0f;
+            for (int k = 0; k < 13; k++)
+            {
+                double el = (k == 0) ? 0.0 : (k <= 6 ? 35.0 : 65.0) * Math.PI / 180.0;
+                double az = (k == 0) ? 0.0 : ((k <= 6 ? (k - 1) * 60.0 : (k - 7) * 60.0 + 30.0) * Math.PI / 180.0);
+                rays[4 * k] = (float)(Math.Sin(el) * Math.Cos(az));
+                rays[4 * k + 1] = (float)(Math.Sin(el) * Math.Sin(az));
+                rays[4 * k + 2] = (float)Math.Cos(el);
+                rays[4 * k + 3] = (float)Math.Cos(el);
+                wsum += rays[4 * k + 3];
+            }
+            float[] dir = new float[3];
+            for (int t = 0; t < T; t++)
+            {
+                float e1x = td[9 * t + 3], e1y = td[9 * t + 4], e1z = td[9 * t + 5];
+                float e2x = td[9 * t + 6], e2y = td[9 * t + 7], e2z = td[9 * t + 8];
+                float nX = e1y * e2z - e1z * e2y, nY = e1z * e2x - e1x * e2z, nZ = e1x * e2y - e1y * e2x;
+                float nl = (float)Math.Sqrt(nX * nX + nY * nY + nZ * nZ);
+                if (!(nl > 1e-12f)) { res[t] = 1f; continue; }
+                nX /= nl; nY /= nl; nZ /= nl;
+                float t1x, t1y, t1z;
+                if (Math.Abs(nX) < 0.9f) { t1x = 0f; t1y = nZ; t1z = -nY; }
+                else { t1x = -nZ; t1y = 0f; t1z = nX; }
+                float tl = (float)Math.Sqrt(t1x * t1x + t1y * t1y + t1z * t1z);
+                t1x /= tl; t1y /= tl; t1z /= tl;
+                float t2x = nY * t1z - nZ * t1y, t2y = nZ * t1x - nX * t1z, t2z = nX * t1y - nY * t1x;
+                float ox = td[9 * t] + (e1x + e2x) / 3f + nX * g.eps;
+                float oy = td[9 * t + 1] + (e1y + e2y) / 3f + nY * g.eps;
+                float oz = td[9 * t + 2] + (e1z + e2z) / 3f + nZ * g.eps;
+                float esc = 0f;
+                for (int k = 0; k < 13; k++)
+                {
+                    float a1 = rays[4 * k], a2 = rays[4 * k + 1], an = rays[4 * k + 2];
+                    dir[0] = a1 * t1x + a2 * t2x + an * nX;
+                    dir[1] = a1 * t1y + a2 * t2y + an * nY;
+                    dir[2] = a1 * t1z + a2 * t2z + an * nZ;
+                    if (!g.AnyHit(ox, oy, oz, dir[0], dir[1], dir[2], t)) esc += rays[4 * k + 3];
+                }
+                res[t] = esc / wsum;
+            }
+            return res;
+        }
+
+        static int Cell(float p, float min, float s, int n)
+        {
+            int i = (int)Math.Floor((p - min) / s);
+            return i < 0 ? 0 : (i >= n ? n - 1 : i);
+        }
+
+        sealed class Grid
+        {
+            public float[] td; public int[] start, cellTris, stamp; public int ray;
+            public int nx, ny, nz; public float minx, miny, minz, maxx, maxy, maxz, sx, sy, sz, eps;
+
+            public bool AnyHit(float ox, float oy, float oz, float dx, float dy, float dz, int self)
+            {
+                ray++;
+                float t0 = 0f, t1 = float.MaxValue;
+                if (!Slab(ox, dx, minx, maxx, ref t0, ref t1)) return false;
+                if (!Slab(oy, dy, miny, maxy, ref t0, ref t1)) return false;
+                if (!Slab(oz, dz, minz, maxz, ref t0, ref t1)) return false;
+                float px = ox + dx * t0, py = oy + dy * t0, pz = oz + dz * t0;
+                int ix = Cell(px, minx, sx, nx), iy = Cell(py, miny, sy, ny), iz = Cell(pz, minz, sz, nz);
+                int stx = dx > 0f ? 1 : (dx < 0f ? -1 : 0), sty = dy > 0f ? 1 : (dy < 0f ? -1 : 0), stz = dz > 0f ? 1 : (dz < 0f ? -1 : 0);
+                float tmx = stx == 0 ? float.MaxValue : (minx + (ix + (stx > 0 ? 1 : 0)) * sx - ox) / dx;
+                float tmy = sty == 0 ? float.MaxValue : (miny + (iy + (sty > 0 ? 1 : 0)) * sy - oy) / dy;
+                float tmz = stz == 0 ? float.MaxValue : (minz + (iz + (stz > 0 ? 1 : 0)) * sz - oz) / dz;
+                float tdx = stx == 0 ? float.MaxValue : sx / Math.Abs(dx);
+                float tdy = sty == 0 ? float.MaxValue : sy / Math.Abs(dy);
+                float tdz = stz == 0 ? float.MaxValue : sz / Math.Abs(dz);
+                while (true)
+                {
+                    int ci = ix + nx * (iy + ny * iz);
+                    for (int k = start[ci]; k < start[ci + 1]; k++)
+                    {
+                        int j = cellTris[k];
+                        if (j == self || stamp[j] == ray) continue;
+                        stamp[j] = ray;
+                        if (Hit(j, ox, oy, oz, dx, dy, dz)) return true;
+                    }
+                    if (tmx < tmy && tmx < tmz) { ix += stx; if (ix < 0 || ix >= nx) return false; tmx += tdx; }
+                    else if (tmy < tmz) { iy += sty; if (iy < 0 || iy >= ny) return false; tmy += tdy; }
+                    else { iz += stz; if (iz < 0 || iz >= nz) return false; tmz += tdz; }
+                }
+            }
+
+            static bool Slab(float o, float d, float mn, float mx, ref float t0, ref float t1)
+            {
+                if (Math.Abs(d) < 1e-12f) return o >= mn && o <= mx;
+                float a = (mn - o) / d, b = (mx - o) / d;
+                if (a > b) { float s = a; a = b; b = s; }
+                if (a > t0) t0 = a;
+                if (b < t1) t1 = b;
+                return t0 <= t1;
+            }
+
+            bool Hit(int j, float ox, float oy, float oz, float dx, float dy, float dz)
+            {
+                int b = 9 * j;
+                float e1x = td[b + 3], e1y = td[b + 4], e1z = td[b + 5];
+                float e2x = td[b + 6], e2y = td[b + 7], e2z = td[b + 8];
+                float px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+                float det = e1x * px + e1y * py + e1z * pz;
+                if (Math.Abs(det) < 1e-14f) return false;
+                float inv = 1f / det;
+                float s0 = ox - td[b], s1 = oy - td[b + 1], s2 = oz - td[b + 2];
+                float u = (s0 * px + s1 * py + s2 * pz) * inv;
+                if (u < -1e-5f || u > 1.00001f) return false;
+                float qx = s1 * e1z - s2 * e1y, qy = s2 * e1x - s0 * e1z, qz = s0 * e1y - s1 * e1x;
+                float w = (dx * qx + dy * qy + dz * qz) * inv;
+                if (w < -1e-5f || u + w > 1.00001f) return false;
+                float t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+                return t > eps;
+            }
+        }
+    }
+
+    // Translations
     internal static class Loc
     {
         static readonly Dictionary<string, string> cache = new Dictionary<string, string>();
@@ -5066,6 +6220,7 @@ namespace ReforgedRedux
         }
     }
 
+    // Texture baking and the paint cache
     internal static class WeatherCache
     {
         const string OverlayPath = "ReforgedRedux/Weather/";
@@ -5277,7 +6432,8 @@ namespace ReforgedRedux
             return t * t * (3f - 2f * t);
         }
 
-        static List<Renderer> PartRenderers(Part part)
+        // Texture size on the part
+        internal static List<Renderer> PartRenderers(Part part)
         {
             List<Renderer> mine = new List<Renderer>();
             if (part == null) return mine;
@@ -5311,6 +6467,14 @@ namespace ReforgedRedux
             }
             for (int i = 0; i < drop.Count; i++) masks.Remove(drop[i]);
         }
+        internal static int SizeStep(float x) { return Mathf.RoundToInt(Mathf.Log(Mathf.Max(x, 1e-3f)) * 200f); }
+        internal static string ShapeStep(Vector3 sz)
+        {
+            float big = Mathf.Max(1e-3f, Mathf.Max(sz.x, Mathf.Max(sz.y, sz.z)));
+            return SizeStep(big) + "," + Mathf.RoundToInt(sz.x / big * 97.3f) + "," + Mathf.RoundToInt(sz.y / big * 97.3f) + "," + Mathf.RoundToInt(sz.z / big * 97.3f);
+        }
+        static float SnapSize(float x) { return (x < 1e-3f) ? x : Mathf.Exp(SizeStep(x) / 200f); }
+
         static float[] UvWorldScale(Part part)
         {
             if (part == null) return null;
@@ -5323,10 +6487,11 @@ namespace ReforgedRedux
                 double su = 0.0, sv = 0.0, sa = 0.0;
                 float umin = float.MaxValue, umax = float.MinValue, vmin = float.MaxValue, vmax = float.MinValue;
                 List<Renderer> rs = PartRenderers(part);
+                List<Transform> jet = ModuleReforged.Shrouds(part);
                 for (int i = 0; i < rs.Count; i++)
                 {
                     Renderer r = rs[i];
-                    if (r == null) continue;
+                    if (r == null || ModuleReforged.IsEffect(r) || ModuleReforged.InShroud(r, jet)) continue;
                     Mesh m = ModuleReforged.MeshOf(r);
                     if (m == null || !m.isReadable) continue;
                     Vector3[] vs = m.vertices;
@@ -5357,7 +6522,7 @@ namespace ReforgedRedux
                     }
                 }
                 if (sa > 1e-9 && su > 1e-9 && sv > 1e-9)
-                    result = new float[] { (float)(su / sa), (float)(sv / sa), (umax - umin) > 1.01f ? 1f : 0f, (vmax - vmin) > 1.01f ? 1f : 0f };
+                    result = new float[] { SnapSize((float)(su / sa)), SnapSize((float)(sv / sa)), (umax - umin) > 1.01f ? 1f : 0f, (vmax - vmin) > 1.01f ? 1f : 0f };
             }
             catch { result = null; }
             uvScaleCache[key] = result;
@@ -5381,6 +6546,7 @@ namespace ReforgedRedux
             catch { return 2.5f; }
         }
 
+        // Region sides and tilt
         internal static bool RegionAxisDir(string tok, out Vector3 dir, out float cut, out float fade, out float height)
         {
             dir = Vector3.up; cut = 0.4f; fade = 0.2f; height = 1f;
@@ -5409,6 +6575,60 @@ namespace ReforgedRedux
             return false;
         }
 
+        internal static float RegionTilt(string tok) { return TokenRot(tok, 4); }
+        internal static float RegionTilt2(string tok) { return TokenRot(tok, 5); }
+        internal static bool HasTilt(string tok) { return Mathf.Abs(RegionTilt(tok)) > 0.01f || Mathf.Abs(RegionTilt2(tok)) > 0.01f; }
+        static float TokenRot(string tok, int field)
+        {
+            if (string.IsNullOrEmpty(tok) || tok[0] != 'g') return 0f;
+            string[] f = tok.Substring(1).Split('_');
+            int rot;
+            return (f.Length > field && int.TryParse(f[field], out rot)) ? rot % 360 : 0f;
+        }
+
+        internal static Quaternion TiltQuat(Vector3 dir, float deg, float deg2, Vector3 size)
+        {
+            if (Mathf.Abs(deg) < 0.01f && Mathf.Abs(deg2) < 0.01f) return Quaternion.identity;
+            int a = (Mathf.Abs(dir.x) > 0.5f) ? 0 : (Mathf.Abs(dir.y) > 0.5f ? 1 : 2);
+            int pa = (a == 0) ? 1 : 0, qa = (a == 2) ? 1 : 2;
+            float sp = size[pa], sq = size[qa];
+            int axis = (Mathf.Abs(sp - sq) <= 0.15f * Mathf.Max(sp, sq)) ? ((a == 1) ? 0 : 1) : (sp < sq ? pa : qa);
+            int axis2 = (axis == pa) ? qa : pa;
+            return Quaternion.AngleAxis(deg, FrameAxis(axis)) * Quaternion.AngleAxis(deg2, FrameAxis(axis2));
+        }
+        static Vector3 FrameAxis(int i) { return (i == 0) ? Vector3.right : ((i == 1) ? Vector3.up : Vector3.forward); }
+
+        internal static Vector3 AxesSize(IList<Renderer> rs, Part owner, Vector3 ax, Vector3 ay, Vector3 az)
+        {
+            Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
+            bool any = false;
+            for (int i = 0; i < rs.Count; i++)
+            {
+                Renderer r = rs[i];
+                if (r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                if (owner != null) { Part o = r.GetComponentInParent<Part>(); if (o != null && o != owner) continue; }
+                Mesh m = ModuleReforged.MeshOf(r);
+                if (m == null) continue;
+                Bounds b = m.bounds;
+                for (int c = 0; c < 8; c++)
+                {
+                    Vector3 lp = new Vector3((c & 1) == 0 ? b.min.x : b.max.x, (c & 2) == 0 ? b.min.y : b.max.y, (c & 4) == 0 ? b.min.z : b.max.z);
+                    Vector3 w = r.transform.TransformPoint(lp);
+                    Vector3 pr = new Vector3(Vector3.Dot(w, ax), Vector3.Dot(w, ay), Vector3.Dot(w, az));
+                    lo = Vector3.Min(lo, pr); hi = Vector3.Max(hi, pr);
+                    any = true;
+                }
+            }
+            return any ? hi - lo : Vector3.one;
+        }
+
+        internal static Quaternion TiltLocal(string tok, Vector3 ldir, IList<Renderer> rs, Part owner, Transform frame)
+        {
+            if (!HasTilt(tok) || frame == null) return Quaternion.identity;
+            return TiltQuat(ldir, RegionTilt(tok), RegionTilt2(tok), AxesSize(rs, owner, frame.right, frame.up, frame.forward));
+        }
+
+        // Masks for faded paint
         internal static float[] GetMask(Part part, string place)
         {
             if (part == null) return null;
@@ -5430,9 +6650,11 @@ namespace ReforgedRedux
             {
                 float rcut, rfade, rheight;
                 Vector3 dir;
+                Vector3 upL = Vector3.up;
                 if (!RegionAxisDir(place, out dir, out rcut, out rfade, out rheight)) { dir = Vector3.up; rcut = 0.4f; }
+                else { Quaternion tq = TiltLocal(place, dir, rs, part, part.transform); dir = tq * dir; upL = tq * Vector3.up; }
                 Vector3 qn, qu; float qd, qfl, qhd, qhf; bool quH;
-                bool qPlane = ModuleReforged.ParsePlane(place, out qn, out qd, out qfl, out quH, out qu, out qhd, out qhf);
+                bool qPlane = ModuleReforged.PlaneLocal(part, place, out qn, out qd, out qfl, out quH, out qu, out qhd, out qhf);
                 float lo = float.MaxValue, hi = float.MinValue;
                 float vlo = float.MaxValue, vhi = float.MinValue;
                 List<Mesh> meshes = new List<Mesh>(); List<Transform> trs = new List<Transform>();
@@ -5448,8 +6670,9 @@ namespace ReforgedRedux
                         float c = Vector3.Dot(pl, dir);
                         if (c < lo) lo = c;
                         if (c > hi) hi = c;
-                        if (pl.y < vlo) vlo = pl.y;
-                        if (pl.y > vhi) vhi = pl.y;
+                        float py = Vector3.Dot(pl, upL);
+                        if (py < vlo) vlo = py;
+                        if (py > vhi) vhi = py;
                     }
                     meshes.Add(mesh); trs.Add(rs[i].transform);
                 }
@@ -5482,7 +6705,7 @@ namespace ReforgedRedux
                         float w = Smooth(rcut, rcut + bandC, cA);
                         if (useH)
                         {
-                            float hN = (pl.y - vlo) / (vhi - vlo);
+                            float hN = (Vector3.Dot(pl, upL) - vlo) / (vhi - vlo);
                             w *= 1f - Smooth(rheight - bandH, rheight, hN);
                         }
                         wv[v] = w;
@@ -5639,10 +6862,44 @@ namespace ReforgedRedux
 
         static readonly Dictionary<string, Texture2D> winBaked = new Dictionary<string, Texture2D>();
         static readonly Dictionary<int, string> diskKeyOf = new Dictionary<int, string>();
+        static readonly Dictionary<int, string> diskBaseOf = new Dictionary<int, string>();
+        static readonly HashSet<string> savedNow = new HashSet<string>();
+        static readonly HashSet<string> dropped = new HashSet<string>();
+        static int savedFiles, reusedFiles;
+        static long savedBytes, sceneBytes;
+
+        static void SameBase(Texture from, Texture to)
+        {
+            string b;
+            if (from != null && to != null && diskBaseOf.TryGetValue(from.GetInstanceID(), out b)) diskBaseOf[to.GetInstanceID()] = b;
+        }
+
+        internal static void EndScene(HashSet<int> live)
+        {
+            int removed = 0;
+            if (live != null && savedNow.Count > 0)
+            {
+                HashSet<string> used = new HashSet<string>();
+                foreach (int id in live) { string b; if (diskBaseOf.TryGetValue(id, out b)) used.Add(b); }
+                foreach (string f in savedNow)
+                {
+                    if (used.Contains(f.Substring(0, 32))) continue;
+                    lock (dropped) { dropped.Add(f); DiskDrop(f); }
+                    removed++;
+                }
+            }
+            if (savedFiles > 0 || reusedFiles > 0)
+                Debug.Log("[ReforgedRedux] paint cache: " + savedFiles + " new (" + (savedBytes / 1048576L) + " MB), " + reusedFiles
+                    + " reused, " + removed + " unused removed, limit " + (CacheLimitMB < 0 ? "off" : CacheLimitMB + " MB"));
+            savedNow.Clear();
+            savedFiles = 0; reusedFiles = 0; savedBytes = 0; sceneBytes = 0;
+        }
+
         static readonly HashSet<int> maskDiskTried = new HashSet<int>();
         static string cacheDirPath;
         const int DiskMagic = 0x31584452;
 
+        // Paint cache on disk
         static string CacheDir()
         {
             if (cacheDirPath != null) return cacheDirPath;
@@ -5696,7 +6953,8 @@ namespace ReforgedRedux
             }
         }
 
-        internal static int CacheLimitMB = 0;
+        internal const int DefaultCacheMB = 500;
+        internal static int CacheLimitMB = DefaultCacheMB;
         static int writesSinceTrim;
         static int trimming;
 
@@ -5748,8 +7006,9 @@ namespace ReforgedRedux
         static void DiskWrite(string file, byte[] payload)
         {
             string dir = CacheDir();
-            if (dir == "" || payload == null) return;
-            if (++writesSinceTrim >= 16) { writesSinceTrim = 0; TrimDiskCache(); }
+            if (dir == "" || payload == null || CacheLimitMB < 0) return;
+            lock (dropped) dropped.Remove(file);
+            if (++writesSinceTrim >= 8) { writesSinceTrim = 0; TrimDiskCache(); }
             string path = dir + file + ".bin";
             System.Threading.ThreadPool.QueueUserWorkItem(delegate(object o)
             {
@@ -5757,8 +7016,12 @@ namespace ReforgedRedux
                 try
                 {
                     System.IO.File.WriteAllBytes(tmp, payload);
-                    if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
-                    System.IO.File.Move(tmp, path);
+                    lock (dropped)
+                    {
+                        if (dropped.Contains(file)) { System.IO.File.Delete(tmp); return; }
+                        if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                        System.IO.File.Move(tmp, path);
+                    }
                 }
                 catch { try { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); } catch { } }
             });
@@ -5767,7 +7030,7 @@ namespace ReforgedRedux
         static byte[] DiskRead(string file)
         {
             string dir = CacheDir();
-            if (dir == "") return null;
+            if (dir == "" || CacheLimitMB < 0) return null;
             string path = dir + file + ".bin";
             try
             {
@@ -5810,7 +7073,7 @@ namespace ReforgedRedux
 
         static void SaveTexFile(string file, Texture2D main, Texture2D bump)
         {
-            if (main == null) return;
+            if (main == null || CacheLimitMB < 0) return;
             try
             {
                 System.IO.MemoryStream ms = new System.IO.MemoryStream();
@@ -5819,7 +7082,10 @@ namespace ReforgedRedux
                 PutTex(bw, main);
                 if (bump != null) PutTex(bw, bump);
                 bw.Flush();
+                if (sceneBytes + ms.Length > CacheLimitMB * 1048576L / 10 * 9) return;
                 DiskWrite(file, ms.ToArray());
+                sceneBytes += ms.Length;
+                savedNow.Add(file); savedFiles++; savedBytes += ms.Length;
             }
             catch { }
         }
@@ -5836,6 +7102,7 @@ namespace ReforgedRedux
                 int pos = 8;
                 main = GetTex(d, ref pos, name);
                 if (hasBump) bump = GetTex(d, ref pos, name + "_n");
+                reusedFiles++; sceneBytes += d.Length;
                 return true;
             }
             catch
@@ -5904,6 +7171,7 @@ namespace ReforgedRedux
         static readonly List<int> origOrder = new List<int>();
 
         static readonly Dictionary<int, bool> hasShinyC = new Dictionary<int, bool>();
+        // Keep shiny areas
         public static bool HasShiny(Texture orig)
         {
             if (orig == null) return false;
@@ -6039,6 +7307,7 @@ namespace ReforgedRedux
             return up + mix * sample;
         }
 
+        // TexturesUnlimited recolour
         internal static bool FlattenTu(Texture main, Texture mask, Texture mg, Texture normMask, Texture inMask,
             bool norm, bool input, bool stockSpec, Color c1, Color c2, Color c3,
             Vector4 mm, Vector4 dn, Vector4 mn, Vector4 sn, Vector4 dmv, out Texture2D albedo, out Texture2D gloss)
@@ -6230,7 +7499,7 @@ namespace ReforgedRedux
             if (diskFile != null)
             {
                 Texture2D dm, dn;
-                if (LoadTexFile(diskFile, baked.name, out dm, out dn)) { if (dn != null) UnityEngine.Object.Destroy(dn); winBaked[key] = dm; return dm; }
+                if (LoadTexFile(diskFile, baked.name, out dm, out dn)) { if (dn != null) UnityEngine.Object.Destroy(dn); winBaked[key] = dm; SameBase(baked, dm); return dm; }
             }
             int w, h; Color32[] bp;
             if (ReferenceEquals(baked, lastMainTex) && lastMainPix != null) { w = baked.width; h = baked.height; bp = (Color32[])lastMainPix.Clone(); }
@@ -6263,6 +7532,7 @@ namespace ReforgedRedux
             try { if (w % 4 == 0 && h % 4 == 0) outT.Compress(false); } catch { }
             if (diskFile != null && !SkipDiskWrite) SaveTexFile(diskFile, outT, null);
             winBaked[key] = outT;
+            SameBase(baked, outT);
             return outT;
         }
 
@@ -6277,7 +7547,7 @@ namespace ReforgedRedux
             if (diskFile != null)
             {
                 Texture2D dm, dn;
-                if (LoadTexFile(diskFile, bakedBump.name, out dm, out dn)) { if (dn != null) UnityEngine.Object.Destroy(dn); winBaked[key] = dm; return dm; }
+                if (LoadTexFile(diskFile, bakedBump.name, out dm, out dn)) { if (dn != null) UnityEngine.Object.Destroy(dn); winBaked[key] = dm; SameBase(bakedBump, dm); return dm; }
             }
             int w, h; Color32[] bp;
             if (ReferenceEquals(bakedBump, lastBumpTex) && lastBumpPix != null) { w = bakedBump.width; h = bakedBump.height; bp = (Color32[])lastBumpPix.Clone(); }
@@ -6311,6 +7581,7 @@ namespace ReforgedRedux
             try { if (w % 4 == 0 && h % 4 == 0) outT.Compress(false); } catch { }
             if (diskFile != null && !SkipDiskWrite) SaveTexFile(diskFile, outT, null);
             winBaked[key] = outT;
+            SameBase(bakedBump, outT);
             return outT;
         }
 
@@ -6356,6 +7627,7 @@ namespace ReforgedRedux
         public static bool TryFadeMask(string key, out float[] m) { return masks.TryGetValue(key, out m); }
         public static void PutFadeMask(string key, float[] m) { masks[key] = m; }
 
+        // Freeing unused textures
         public static bool NeedSweep() { int n = baked.Count + winBaked.Count; return n > 48 && n > lastSweepCount + 16; }
 
         static int KeyId(string key, int field)
@@ -6448,7 +7720,7 @@ namespace ReforgedRedux
                 if (kv.Value != null) for (int i = 0; i < kv.Value.Length; i++) if (kv.Value[i] != null) UnityEngine.Object.Destroy(kv.Value[i]);
             tuFlatC.Clear();
             lastMainTex = null; lastMainPix = null; lastBumpTex = null; lastBumpPix = null;
-            diskKeyOf.Clear(); maskDiskTried.Clear();
+            diskKeyOf.Clear(); diskBaseOf.Clear(); maskDiskTried.Clear();
             overlayPix.Clear(); overlayW.Clear(); overlayH.Clear(); overlayOrder.Clear();
             uvScaleCache.Clear();
             hasShinyC.Clear();
@@ -6573,9 +7845,10 @@ namespace ReforgedRedux
             return (Color32[])px.Clone();
         }
 
+        // Baking paint into a texture
         public static Texture Baked(Texture orig, Texture origBump, string stackSpec, Part part, float patScale, out Texture bumpOut)
-        { return Baked(orig, origBump, stackSpec, part, patScale, out bumpOut, null); }
-        public static Texture Baked(Texture orig, Texture origBump, string stackSpec, Part part, float patScale, out Texture bumpOut, float[] maskOverride)
+        { return Baked(orig, origBump, stackSpec, part, patScale, out bumpOut, null, null); }
+        public static Texture Baked(Texture orig, Texture origBump, string stackSpec, Part part, float patScale, out Texture bumpOut, float[] maskOverride, string maskKey)
         {
             bumpOut = null;
             if (patScale <= 0.01f || float.IsNaN(patScale)) patScale = 1f;
@@ -6619,7 +7892,7 @@ namespace ReforgedRedux
                 if (uvs == null) { float dm0 = PartMaxDimension(part); uvs = new float[] { dm0, dm0, 0f, 0f }; }
             }
             string sig = "";
-            if (maskOverride != null) sig += "|k" + MaskHash(maskOverride);
+            if (maskOverride != null) sig += "|k" + (maskKey != null ? maskKey : MaskHash(maskOverride).ToString());
             if (hasPaint) sig += "|pd" + PaintDetailCur.ToString("0.00");
             if (TexSkipCur && hasTexLayer) sig += "|ts";
             bool smallRes = !LowVram && SmallPaintPart(part);
@@ -6656,10 +7929,12 @@ namespace ReforgedRedux
                     baked[key] = dm;
                     bakedToOrig[dm.GetInstanceID()] = orig;
                     diskKeyOf[dm.GetInstanceID()] = diskFile;
+                    diskBaseOf[dm.GetInstanceID()] = diskFile;
                     if (dn != null)
                     {
                         bakedBump[key] = dn;
                         diskKeyOf[dn.GetInstanceID()] = diskFile;
+                        diskBaseOf[dn.GetInstanceID()] = diskFile;
                         if (origBump != null) bumpToOrig[dn.GetInstanceID()] = origBump;
                         else bumpSynth.Add(dn.GetInstanceID());
                         bumpOut = dn;
@@ -6938,9 +8213,11 @@ namespace ReforgedRedux
                     Texture2D sb2;
                     bakedBump.TryGetValue(key, out sb2);
                     diskKeyOf[t.GetInstanceID()] = diskFile;
-                    if (sb2 != null) diskKeyOf[sb2.GetInstanceID()] = diskFile;
+                    diskBaseOf[t.GetInstanceID()] = diskFile;
+                    if (sb2 != null) { diskKeyOf[sb2.GetInstanceID()] = diskFile; diskBaseOf[sb2.GetInstanceID()] = diskFile; }
                     if (!SkipDiskWrite) SaveTexFile(diskFile, t, sb2);
                 }
+                else { SameBase(orig, t); SameBase(orig, bumpOut); }
                 if (!lastBake.ContainsKey(memKey)) lastOrder.Add(memKey);
                 BakeMem nm = new BakeMem();
                 nm.spec = stackSpec; nm.main = bp; nm.bump = nbase; nm.w = w; nm.h = h;
@@ -6960,6 +8237,7 @@ namespace ReforgedRedux
         }
     }
 
+    // Clean-up between scenes
     [KSPAddon(KSPAddon.Startup.Instantly, true)]
     public class ReforgedCacheJanitor : MonoBehaviour
     {
@@ -6967,15 +8245,20 @@ namespace ReforgedRedux
         void OnDestroy() { GameEvents.onGameSceneLoadRequested.Remove(OnScene); }
         void OnScene(GameScenes s)
         {
+            bool ready = GameDatabase.Instance != null && GameDatabase.Instance.IsReady();
+            if (ready) ReforgedPainter.EnsureSettings();
             ModuleReforged.ClearLoadQueue();
+            try { WeatherCache.EndScene(HighLogic.LoadedSceneIsEditor ? ModuleReforged.LiveTextures() : null); }
+            catch (Exception e) { Debug.LogWarning("[ReforgedRedux] paint cache cleanup failed: " + e.Message); }
             WeatherCache.ClearAllBakes();
-            WeatherCache.TrimDiskCache();
+            if (ready) WeatherCache.TrimDiskCache();
         }
 
         float nextDecalCheck;
 
         void Update()
         {
+            ModuleReforged.LiveReset();
             ModuleReforged.FlushMassChange();
             if (Time.realtimeSinceStartup >= nextDecalCheck)
             {
